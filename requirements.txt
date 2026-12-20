@@ -12,7 +12,7 @@ selenium_firefox
 selenium
 ollama
 edge-tts
-moviepy<2
+moviepy<3
 numpy
 Pillow>=13.0.0
 yagmail
