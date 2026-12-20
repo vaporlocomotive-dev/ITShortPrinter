@@ -90,6 +90,7 @@ def _advanced_article_to_ranked_dict(article) -> dict:
         "event_type": event_type,
         "confidence": confidence,
         "audience_fit": audience_fit,
+        "shorts_angle": angle,
         "topic_bucket": bucket,
         "shorts_score": shorts_score,
         "strategy_priority_bonus": policy_bonus,

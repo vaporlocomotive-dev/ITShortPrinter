@@ -31,10 +31,17 @@ def main(argv: list[str] | None = None) -> int:
     snapshots = load_json(args.input, [])
     if not isinstance(snapshots, list):
         parser.error("input must be a JSON array")
-    now = datetime.fromisoformat(args.now.replace("Z", "+00:00")) if args.now else datetime.now(timezone.utc)
+    if args.now:
+        try:
+            now = datetime.fromisoformat(args.now.replace("Z", "+00:00"))
+        except ValueError:
+            parser.error(f"Invalid --now timestamp: {args.now!r}")
+    else:
+        now = datetime.now(timezone.utc)
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
-    cutoff = now.astimezone(timezone.utc) - timedelta(days=max(1, min(args.days, 31)))
+    now_utc = now.astimezone(timezone.utc)
+    cutoff = now_utc - timedelta(days=max(1, min(args.days, 31)))
     weekly = []
     for row in snapshots:
         if not isinstance(row, dict):
@@ -45,14 +52,14 @@ def main(argv: list[str] | None = None) -> int:
                 observed = observed.replace(tzinfo=timezone.utc)
         except ValueError:
             continue
-        if observed.astimezone(timezone.utc) >= cutoff:
+        if cutoff <= observed.astimezone(timezone.utc) <= now_utc:
             weekly.append(row)
 
     result = build_weekly_feedback(weekly, **get_youtube_feedback_config())
     result["window"] = {
         "days": max(1, min(args.days, 31)),
         "start_at": cutoff.isoformat(),
-        "end_at": now.astimezone(timezone.utc).isoformat(),
+        "end_at": now_utc.isoformat(),
     }
     write_json_atomic(args.output, result)
     print(json.dumps({

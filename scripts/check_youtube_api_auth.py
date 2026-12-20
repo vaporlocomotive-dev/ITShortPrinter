@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -36,8 +37,15 @@ def main() -> int:
         )
     print(json.dumps({"channels": compact_channels}, ensure_ascii=False, indent=2))
 
+    if not items:
+        print("WARNING: No YouTube channel returned for authorized account.")
+        return 2
+
     active_ids = {item.get("id") for item in items}
-    expected_channel_id = get_youtube_channel_config()["id"]
+    expected_channel_id = (
+        os.getenv("EXPECTED_YOUTUBE_CHANNEL_ID", "").strip()
+        or get_youtube_channel_config()["id"]
+    )
     if expected_channel_id and expected_channel_id not in active_ids:
         print(f"WARNING: Expected channel id not found: {expected_channel_id}")
         return 3

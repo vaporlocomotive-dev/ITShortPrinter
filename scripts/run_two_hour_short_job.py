@@ -46,6 +46,7 @@ from news.ranker import (  # noqa: E402
     is_channel_scope_excluded,
     select_portfolio_articles,
 )
+from news.sources import PRODUCT_LAUNCH_SOURCES  # noqa: E402
 
 JOB_DIR = ROOT / ".mp" / "two_hour_job"
 LOCK_FILE = JOB_DIR / "run.lock"
@@ -312,12 +313,14 @@ def _row_to_archive_article(row: sqlite3.Row) -> dict[str, Any]:
         article = json.loads(row["payload_json"] or "{}")
     except json.JSONDecodeError:
         article = {}
+    row_source_id = row["source_id"] if "source_id" in row.keys() else ""
     article.update(
         {
             "id": row["id"],
             "title": article.get("title") or row["title"],
             "url": article.get("url") or row["url"] or row["canonical_url"],
             "canonical_url": article.get("canonical_url") or row["canonical_url"] or row["url"],
+            "source_id": article.get("source_id") or row_source_id,
             "source_name": article.get("source_name") or row["source_name"],
             "shorts_score": article.get("shorts_score") if article.get("shorts_score") is not None else row["shorts_score"],
             "event_type": article.get("event_type") or row["event_type"],
@@ -328,8 +331,21 @@ def _row_to_archive_article(row: sqlite3.Row) -> dict[str, Any]:
     return article
 
 
+_PRODUCT_LAUNCH_SOURCE_IDS = {
+    _norm(s.get("id", "")) for s in PRODUCT_LAUNCH_SOURCES if s.get("id")
+}
+_PRODUCT_LAUNCH_SOURCE_NAMES = {
+    _norm(s.get("name", "")) for s in PRODUCT_LAUNCH_SOURCES if s.get("name")
+}
+
+
 def _is_dedicated_product_launch_archive_source(article: dict[str, Any]) -> bool:
+    source_id = _norm(_article_get(article, "source_id", ""))
     source = _norm(_article_get(article, "source_name", ""))
+    if source_id and source_id in _PRODUCT_LAUNCH_SOURCE_IDS:
+        return True
+    if source and source in _PRODUCT_LAUNCH_SOURCE_NAMES:
+        return True
     return (
         "product launch" in source
         or "product_launch" in source
@@ -357,7 +373,7 @@ def _archive_fallback_candidates(
     try:
         rows = con.execute(
             """
-            SELECT id, payload_json, title, url, canonical_url, source_name,
+            SELECT id, payload_json, title, url, canonical_url, source_id, source_name,
                    shorts_score, event_type, published_at, fetched_at, archived_at
             FROM articles
             WHERE shorts_video_status = 'not_generated'

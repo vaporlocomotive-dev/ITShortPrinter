@@ -20,6 +20,7 @@ from config import get_default_text_model
 from config import get_news_pipeline_config
 from config import get_ollama_model
 from llm_provider import generate_text
+from news.ranker import is_channel_scope_excluded
 from status import info
 from status import warning
 from utils import DEFAULT_MAX_HTTP_BYTES
@@ -549,6 +550,16 @@ class NewsPipeline:
             content=content,
             summary=summary,
             published_at=published_at,
+        ):
+            return None
+
+        if is_channel_scope_excluded(
+            {
+                "title": title,
+                "summary": summary,
+                "content": content,
+                "raw_excerpt": summary,
+            }
         ):
             return None
 

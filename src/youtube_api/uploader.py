@@ -127,13 +127,23 @@ def upload_video(
         made_for_kids=made_for_kids,
     )
     media = MediaFileUpload(str(path), mimetype="video/*", resumable=True)
-    request = youtube.videos().insert(
-        part="snippet,status",
-        body=body,
-        media_body=media,
-        notifySubscribers=bool(notify_subscribers),
-    )
-    response = request.execute()
+    try:
+        request = youtube.videos().insert(
+            part="snippet,status",
+            body=body,
+            media_body=media,
+            notifySubscribers=bool(notify_subscribers),
+        )
+        response = request.execute()
+    finally:
+        try:
+            stream_attr = getattr(media, "stream", None)
+            stream = stream_attr() if callable(stream_attr) else stream_attr
+            close = getattr(stream, "close", None)
+            if callable(close):
+                close()
+        except Exception:
+            pass
     video_id = str(response.get("id", "")).strip()
     if not video_id:
         raise RuntimeError(f"YouTube API upload did not return a video id: {response}")

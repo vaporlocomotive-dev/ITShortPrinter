@@ -766,6 +766,8 @@ class BatchUploadAndStudioRound3Tests(unittest.TestCase):
                             "article_title": "Good public short",
                             "article_url": "https://example.com/public-ok",
                             "metadata": {"title": "검수 통과 쇼츠"},
+                            "review_quality_pass": True,
+                            "structure_quality_pass": True,
                             "overall_quality_pass": True,
                         },
                         {
@@ -888,7 +890,12 @@ class BatchUploadAndStudioRound3Tests(unittest.TestCase):
             manifest.write_text(
                 json.dumps(
                     [
-                        {"metadata": {"title": "승인된 쇼츠 제목"}, "overall_quality_pass": True},
+                        {
+                            "metadata": {"title": "승인된 쇼츠 제목"},
+                            "review_quality_pass": True,
+                            "structure_quality_pass": True,
+                            "overall_quality_pass": True,
+                        },
                         {"metadata": {"title": "미승인 쇼츠 제목"}, "overall_quality_pass": False},
                     ],
                     ensure_ascii=False,

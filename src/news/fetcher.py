@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import codecs
 import html
 import re
 import time
@@ -8,7 +9,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
-from utils import DEFAULT_MAX_HTTP_BYTES, safe_urlopen_read
+from utils import DEFAULT_MAX_HTTP_BYTES, safe_urlopen_read, validate_http_url
 
 
 _CDATA_SPLIT_RE = re.compile(r"(<!\[CDATA\[.*?\]\]>)", flags=re.DOTALL)
@@ -16,6 +17,32 @@ _ILLEGAL_XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 _UNSUPPORTED_XML_ENTITY_RE = re.compile(
     r"&(?!amp;|lt;|gt;|apos;|quot;|#[0-9]+;|#x[0-9a-fA-F]+;)"
 )
+_XML_ENCODING_RE = re.compile(
+    r'<\?xml[^>]*?\bencoding\s*=\s*["\']([^"\']+)["\']',
+    flags=re.IGNORECASE,
+)
+
+
+def _decode_xml_bytes(raw_bytes: bytes) -> str:
+    if raw_bytes.startswith(codecs.BOM_UTF8):
+        return raw_bytes.decode("utf-8-sig", errors="replace")
+    if raw_bytes.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+        return raw_bytes.decode("utf-32", errors="replace")
+    if raw_bytes.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return raw_bytes.decode("utf-16", errors="replace")
+
+    prolog = raw_bytes[:512].decode("ascii", errors="ignore")
+    match = _XML_ENCODING_RE.search(prolog)
+    if match:
+        declared = match.group(1).strip()
+        try:
+            codec = codecs.lookup(declared)
+            if getattr(codec, "_is_text_encoding", True):
+                return raw_bytes.decode(codec.name, errors="replace")
+        except (LookupError, UnicodeError):
+            pass
+
+    return raw_bytes.decode("utf-8", errors="replace")
 
 
 def _escape_unsupported_xml_entities(xml_text: str) -> str:
@@ -44,9 +71,12 @@ def _atom_entry_link(item: ET.Element) -> str:
 
 
 def _text(element: ET.Element | None, default: str = "") -> str:
-    if element is None or element.text is None:
+    if element is None:
         return default
-    return html.unescape(element.text.strip())
+    text = "".join(element.itertext()).strip()
+    if not text:
+        return default
+    return html.unescape(text)
 
 
 def _child_text(element: ET.Element, local_name: str, default: str = "") -> str:
@@ -79,7 +109,14 @@ def parse_rss(xml_text: str, source_id: str, source_name: str, source_tier: str,
         if not link:
             link = _atom_entry_link(item)
         if link:
-            link = urljoin(base_url, link.strip())
+            raw_link = link.strip()
+            if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_link):
+                continue
+            link = urljoin(base_url, raw_link)
+            try:
+                validate_http_url(link)
+            except ValueError:
+                continue
         excerpt = _child_text(item, "description") or _child_text(item, "summary") or _child_text(item, "content")
         published = _child_text(item, "pubDate") or _child_text(item, "published") or _child_text(item, "updated")
 
@@ -118,7 +155,7 @@ def fetch_rss(
         timeout=timeout,
         max_bytes=max_bytes,
     )
-    xml_text = raw_bytes.decode("utf-8", errors="replace")
+    xml_text = _decode_xml_bytes(raw_bytes)
     time.sleep(1)
     return parse_rss(
         xml_text,

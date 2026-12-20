@@ -163,6 +163,12 @@ def _quality_failed(item: dict, visibility: str = "unlisted") -> bool:
         if visibility_norm == "public":
             return True
         return os.environ.get("ALLOW_UNREVIEWED_UPLOADS", "").strip().lower() not in {"1", "true", "yes"}
+    if visibility_norm == "public":
+        return (
+            item.get("review_quality_pass") is not True
+            or item.get("structure_quality_pass") is not True
+            or item.get("overall_quality_pass") is not True
+        )
     if item.get("review_quality_pass", True) is not True:
         return True
     if item.get("structure_quality_pass", True) is not True:
@@ -177,7 +183,7 @@ def _has_quality_fields(item: dict) -> bool:
     )
 
 
-def _quality_failure_reason(item: dict) -> str:
+def _quality_failure_reason(item: dict, visibility: str = "unlisted") -> str:
     if item.get("placeholder_visuals_used") is True:
         return "placeholder_visuals_used"
     if not _has_quality_fields(item):
@@ -186,13 +192,17 @@ def _quality_failure_reason(item: dict) -> str:
         return "review_quality_failed"
     if "structure_quality_pass" in item and item.get("structure_quality_pass") is not True:
         return "structure_quality_failed"
+    if (visibility or "unlisted").strip().lower() == "public" and not all(
+        key in item for key in ("review_quality_pass", "structure_quality_pass", "overall_quality_pass")
+    ):
+        return "quality_fields_incomplete"
     if "overall_quality_pass" not in item:
         return "quality_fields_incomplete"
     return "overall_quality_failed"
 
 
-def _skip_quality_failed_result(item: dict, video_path: str) -> dict:
-    reason = _quality_failure_reason(item)
+def _skip_quality_failed_result(item: dict, video_path: str, visibility: str = "unlisted") -> dict:
+    reason = _quality_failure_reason(item, visibility=visibility)
     return {
         "rank": item["rank"],
         "video_path": video_path,
@@ -261,7 +271,7 @@ def upload_manifest_with_api(
         raw_video_path = str(item.get("video_path") or "").strip()
         video_path = str(Path(raw_video_path).resolve()) if raw_video_path else ""
         if _quality_failed(item, visibility=visibility):
-            result = _skip_quality_failed_result(item, video_path)
+            result = _skip_quality_failed_result(item, video_path, visibility=visibility)
             results.append(result)
             _write_results(output_manifest, results)
             if update_archive:

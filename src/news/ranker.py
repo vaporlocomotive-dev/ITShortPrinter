@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -790,11 +791,13 @@ def load_performance_weights(
         multipliers = runtime.get("runtime_weights", {}) if isinstance(runtime, dict) else {}
         if isinstance(multipliers, dict):
             data["runtime_topic_bonuses"] = {
-                str(bucket): max(-3, min(3, int(round((float(multiplier) - 1.0) * 20))))
+                str(bucket): max(-3, min(3, int(round((max(0.0, min(2.0, float(multiplier))) - 1.0) * 20))))
                 for bucket, multiplier in multipliers.items()
                 if isinstance(multiplier, (int, float))
+                and not isinstance(multiplier, bool)
+                and math.isfinite(multiplier)
             }
-    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+    except (OSError, ValueError, TypeError, OverflowError, json.JSONDecodeError):
         pass
     return data
 
@@ -811,7 +814,7 @@ def learned_performance_weight_bonus(bucket: str, audience_fit: str, angle: dict
         ("angles", angle.get("angle_type", "")),
     ):
         value = (weights.get(section) or {}).get(key, 0)
-        if isinstance(value, (int, float)):
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
             bonus += int(round(value))
     return max(-8, min(bonus, 8))
 

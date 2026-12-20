@@ -367,69 +367,75 @@ def main():
             else:
                 twitter = Twitter(selected_account["id"], selected_account["nickname"], selected_account["firefox_profile"], selected_account["topic"])
 
-                while True:
-                    user_input = prompt_numbered_option(TWITTER_OPTIONS)
-
-                    if user_input == 1:
-                        twitter.post()
-                    elif user_input == 2:
-                        posts = twitter.get_posts()
-
-                        posts_table = PrettyTable()
-
-                        posts_table.field_names = ["ID", "Date", "Content"]
-
-                        for idx, post in enumerate(posts, start=1):
-                            posts_table.add_row([
-                                idx,
-                                colored(post["date"], "blue"),
-                                colored(post["content"][:60] + "...", "green")
-                            ])
-
-                        print(posts_table)
-                    elif user_input == 3:
-                        info("How often do you want to post?")
-                        user_input = prompt_numbered_option(
-                            TWITTER_CRON_OPTIONS,
-                            "Select an Option: ",
-                        )
-
-                        cron_script_path = os.path.join(ROOT_DIR, "src", "cron.py")
-                        command = [
-                            sys.executable,
-                            cron_script_path,
-                            "twitter",
-                            selected_account["id"],
-                            get_active_model() or "",
-                        ]
-
-                        def job():
-                            subprocess.run(command)
+                try:
+                    while True:
+                        user_input = prompt_numbered_option(TWITTER_OPTIONS)
 
                         if user_input == 1:
-                            # Post Once a day
-                            schedule.every(1).day.do(job)
-                            _ensure_scheduler_running()
-                            success("Set up CRON Job.")
+                            twitter.post()
                         elif user_input == 2:
-                            # Post twice a day
-                            schedule.every().day.at("10:00").do(job)
-                            schedule.every().day.at("16:00").do(job)
-                            _ensure_scheduler_running()
-                            success("Set up CRON Job.")
+                            posts = twitter.get_posts()
+
+                            posts_table = PrettyTable()
+
+                            posts_table.field_names = ["ID", "Date", "Content"]
+
+                            for idx, post in enumerate(posts, start=1):
+                                posts_table.add_row([
+                                    idx,
+                                    colored(post["date"], "blue"),
+                                    colored(post["content"][:60] + "...", "green")
+                                ])
+
+                            print(posts_table)
                         elif user_input == 3:
-                            # Post thrice a day
-                            schedule.every().day.at("08:00").do(job)
-                            schedule.every().day.at("12:00").do(job)
-                            schedule.every().day.at("18:00").do(job)
-                            _ensure_scheduler_running()
-                            success("Set up CRON Job.")
-                        else:
+                            info("How often do you want to post?")
+                            user_input = prompt_numbered_option(
+                                TWITTER_CRON_OPTIONS,
+                                "Select an Option: ",
+                            )
+
+                            cron_script_path = os.path.join(ROOT_DIR, "src", "cron.py")
+                            command = [
+                                sys.executable,
+                                cron_script_path,
+                                "twitter",
+                                selected_account["id"],
+                                get_active_model() or "",
+                            ]
+
+                            def job():
+                                subprocess.run(command)
+
+                            if user_input == 1:
+                                # Post Once a day
+                                schedule.every(1).day.do(job)
+                                _ensure_scheduler_running()
+                                success("Set up CRON Job.")
+                            elif user_input == 2:
+                                # Post twice a day
+                                schedule.every().day.at("10:00").do(job)
+                                schedule.every().day.at("16:00").do(job)
+                                _ensure_scheduler_running()
+                                success("Set up CRON Job.")
+                            elif user_input == 3:
+                                # Post thrice a day
+                                schedule.every().day.at("08:00").do(job)
+                                schedule.every().day.at("12:00").do(job)
+                                schedule.every().day.at("18:00").do(job)
+                                _ensure_scheduler_running()
+                                success("Set up CRON Job.")
+                            else:
+                                break
+                        elif user_input == 4:
+                            if get_verbose():
+                                info(" => Climbing Options Ladder...", False)
                             break
-                    elif user_input == 4:
-                        if get_verbose():
-                            info(" => Climbing Options Ladder...", False)
-                        break
+                finally:
+                    try:
+                        twitter.quit()
+                    except Exception:
+                        pass
     elif user_input == 3:
         info("Starting Affiliate Marketing...")
 
@@ -462,8 +468,14 @@ def main():
 
                 afm = AffiliateMarketing(affiliate_link, account["firefox_profile"], account["id"], account["nickname"], account["topic"])
 
-                afm.generate_pitch()
-                afm.share_pitch("twitter")
+                try:
+                    afm.generate_pitch()
+                    afm.share_pitch("twitter")
+                finally:
+                    try:
+                        afm.quit()
+                    except Exception:
+                        pass
         else:
             table = PrettyTable()
             table.field_names = ["ID", "Affiliate Link", "Twitter Account UUID"]
@@ -499,8 +511,14 @@ def main():
 
                 afm = AffiliateMarketing(selected_product["affiliate_link"], account["firefox_profile"], account["id"], account["nickname"], account["topic"])
 
-                afm.generate_pitch()
-                afm.share_pitch("twitter")
+                try:
+                    afm.generate_pitch()
+                    afm.share_pitch("twitter")
+                finally:
+                    try:
+                        afm.quit()
+                    except Exception:
+                        pass
 
     elif user_input == 4:
         info("Starting Outreach...")

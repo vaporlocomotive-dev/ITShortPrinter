@@ -35,11 +35,11 @@ def _is_reviewed_manifest_item(item: dict) -> bool:
         return False
     if item.get("placeholder_visuals_used") is True:
         return False
-    if item.get("review_quality_pass", True) is not True:
-        return False
-    if item.get("structure_quality_pass", True) is not True:
-        return False
-    return item.get("overall_quality_pass") is True
+    return (
+        item.get("review_quality_pass") is True
+        and item.get("structure_quality_pass") is True
+        and item.get("overall_quality_pass") is True
+    )
 
 
 def load_reviewed_draft_titles(manifest_path: Path) -> set[str]:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -85,7 +86,10 @@ def get_channel_summary(youtube=None) -> dict[str, Any]:
     if not channels:
         raise RuntimeError("No YouTube channel returned for authorized account.")
     active = None
-    expected_channel_id = get_youtube_channel_config()["id"]
+    expected_channel_id = (
+        os.getenv("EXPECTED_YOUTUBE_CHANNEL_ID", "").strip()
+        or get_youtube_channel_config()["id"]
+    )
     for item in channels:
         if expected_channel_id and item.get("id") == expected_channel_id:
             active = item

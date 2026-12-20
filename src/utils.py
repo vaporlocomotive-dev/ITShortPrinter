@@ -1175,6 +1175,10 @@ def _validate_zip_member(info: zipfile.ZipInfo, dest_root: Path) -> tuple[Path, 
         raise ValueError(f"Refusing drive-prefixed path in ZIP archive: {name!r}")
 
     for part in parts:
+        if part.endswith((".", " ")):
+            raise ValueError(
+                f"Refusing trailing dot/space path component in ZIP archive: {name!r}"
+            )
         stem = part.split(".", 1)[0].rstrip(" ").upper()
         if stem in _WINDOWS_RESERVED_DEVICE_NAMES:
             raise ValueError(

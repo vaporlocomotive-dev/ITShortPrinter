@@ -4,9 +4,11 @@ from __future__ import annotations
 import json
 import math
 import os
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
+from uuid import uuid4
 
 
 def _utc(value: datetime | str) -> datetime:
@@ -20,10 +22,35 @@ def _utc(value: datetime | str) -> datetime:
 
 
 def _number(value: Any, default: float = 0.0) -> float:
+    if isinstance(value, bool):
+        return default
     try:
-        return float(value)
+        parsed = float(value)
     except (TypeError, ValueError):
         return default
+    if not math.isfinite(parsed):
+        return default
+    return parsed
+
+
+def _has_usable_analytics(analytics: Any) -> bool:
+    if not isinstance(analytics, dict):
+        return False
+    for key in (
+        "average_view_percentage",
+        "averageViewPercentage",
+        "average_view_duration_seconds",
+        "averageViewDuration",
+    ):
+        value = analytics.get(key)
+        if value is None or isinstance(value, bool):
+            continue
+        try:
+            if math.isfinite(float(value)):
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
 
 
 def _video_id(video: dict[str, Any]) -> str:
@@ -99,8 +126,9 @@ def merge_48h_snapshots(
                 rows[old_index]["topic_bucket"] = new_bucket
             continue
 
-        analytics_available = video_id in analytics_by_video
-        analytics = analytics_by_video.get(video_id) or {}
+        raw_analytics = analytics_by_video.get(video_id)
+        analytics_available = _has_usable_analytics(raw_analytics)
+        analytics = raw_analytics if isinstance(raw_analytics, dict) else {}
         row = {
             "video_id": video_id,
             "title": str(video.get("title") or ""),
@@ -200,7 +228,22 @@ def load_json(path: Path, default: Any) -> Any:
 
 def write_json_atomic(path: Path, payload: Any) -> None:
     """Atomically replace local state so retries remain idempotent."""
+    encoded = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(temporary, path)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.{uuid4().hex[:8]}.tmp")
+    try:
+        temporary.write_text(encoded, encoding="utf-8")
+        for attempt in range(5):
+            try:
+                os.replace(temporary, path)
+                return
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+    except Exception:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
