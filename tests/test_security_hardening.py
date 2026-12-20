@@ -629,7 +629,7 @@ class HermesImageBoundarySecurityTests(unittest.TestCase):
                         result = youtube_visuals.generate_hermes_cli_image("프롬프트", images)
                     self.assertIsNotNone(result)
                     self.assertEqual(len(images), 1)
-                    self.assertTrue(Path(result).is_relative_to((root_dir / ".mp").resolve()))
+                    self.assertTrue(Path(result).resolve().is_relative_to((root_dir / ".mp").resolve()))
 
     def test_consume_hermes_queued_image_rejects_symlinks_and_escaping_paths(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
