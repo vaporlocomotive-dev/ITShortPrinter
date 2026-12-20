@@ -71,7 +71,7 @@ ImageMagick 설정은 이전 워크플로와의 호환을 위해 남아 있지�
 저장소 루트에서 실행하세요.
 
 ```bash
-git clone https://github.com/hvboq/ITShortPrinter.git
+git clone https://github.com/vaporlocomotive-dev/ITShortPrinter.git
 cd ITShortPrinter
 ```
 
