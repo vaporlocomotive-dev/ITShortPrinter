@@ -18,7 +18,7 @@ from config import get_hermes_model
 from config import get_hermes_provider
 from config import get_ollama_base_url
 from config import get_text_provider
-from utils import validate_public_http_url
+from utils import DEFAULT_MAX_HTTP_BYTES, safe_http_request, validate_public_http_url
 
 _GEMINI_MODEL_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _selected_model: str | None = None
@@ -180,12 +180,14 @@ def _generate_text_with_gemini(prompt: str, model_name: str) -> str:
         },
     }
 
-    response = requests.post(
+    response = safe_http_request(
+        "POST",
         endpoint,
         headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
         json=payload,
         timeout=180,
-        allow_redirects=False,
+        max_bytes=DEFAULT_MAX_HTTP_BYTES,
+        requester=requests.post,
     )
     status_code = getattr(response, "status_code", None)
     if isinstance(status_code, int) and 300 <= status_code < 400:

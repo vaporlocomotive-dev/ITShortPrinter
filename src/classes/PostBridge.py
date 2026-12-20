@@ -8,7 +8,13 @@ from urllib.parse import urlparse
 
 import requests
 
-from utils import validate_public_http_url
+from utils import (
+    DEFAULT_MAX_HTTP_BYTES,
+    _consume_requests_response_bounded,
+    _is_real_requests_session,
+    _safe_close,
+    safe_http_request,
+)
 
 _REAL_OS_PATH_EXISTS = os.path.exists
 
@@ -40,7 +46,11 @@ class PostBridge:
         session: Optional[requests.Session] = None,
         max_retries: int = 3,
     ) -> None:
-        self._session = session or requests.Session()
+        if session is None:
+            self._session = requests.Session()
+            self._session.trust_env = False
+        else:
+            self._session = session
         self._headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
@@ -188,13 +198,6 @@ class PostBridge:
                 "Post Bridge did not return a media_id and upload_url."
             )
 
-        try:
-            validate_public_http_url(upload_url, resolve_dns=False)
-        except ValueError as exc:
-            raise PostBridgeClientError(
-                f"Post Bridge returned an unsafe upload URL: {exc}"
-            ) from exc
-
         with open(file_path, "rb") as media_file:
             self._request(
                 "PUT",
@@ -204,6 +207,7 @@ class PostBridge:
                 timeout=600,
                 expected_statuses={200, 201},
                 use_default_headers=False,
+                pin_public_dns=True,
             )
 
         return media_id
@@ -281,6 +285,8 @@ class PostBridge:
         timeout: int = 60,
         expected_statuses: Optional[set[int]] = None,
         use_default_headers: bool = True,
+        pin_public_dns: bool = False,
+        max_bytes: int = DEFAULT_MAX_HTTP_BYTES,
         **kwargs,
     ) -> requests.Response:
         if expected_statuses is None:
@@ -291,6 +297,7 @@ class PostBridge:
             merged_headers.update(headers)
 
         kwargs.pop("allow_redirects", None)
+        kwargs.pop("stream", None)
         last_exception = None
 
         for attempt in range(1, self._max_retries + 1):
@@ -299,14 +306,30 @@ class PostBridge:
                 if hasattr(request_data, "seek"):
                     request_data.seek(0)
 
-                response = self._session.request(
-                    method,
-                    url,
-                    headers=merged_headers,
-                    timeout=timeout,
-                    allow_redirects=False,
-                    **kwargs,
-                )
+                if pin_public_dns:
+                    response = safe_http_request(
+                        method,
+                        url,
+                        session=self._session,
+                        headers=merged_headers,
+                        timeout=timeout,
+                        max_bytes=max_bytes,
+                        **kwargs,
+                    )
+                else:
+                    request_kwargs = dict(kwargs)
+                    if _is_real_requests_session(self._session):
+                        request_kwargs["stream"] = True
+                    response = self._session.request(
+                        method,
+                        url,
+                        headers=merged_headers,
+                        timeout=timeout,
+                        allow_redirects=False,
+                        **request_kwargs,
+                    )
+            except ValueError as exc:
+                raise PostBridgeClientError(str(exc)) from exc
             except requests.RequestException as exc:
                 last_exception = exc
                 if attempt == self._max_retries:
@@ -315,23 +338,41 @@ class PostBridge:
                 continue
 
             if 300 <= response.status_code < 400:
+                _safe_close(response)
                 raise PostBridgeClientError(
                     f"Post Bridge API returned unexpected redirect HTTP {response.status_code}.",
                     status_code=response.status_code,
                 )
 
-            if response.status_code in expected_statuses:
-                return response
-
             if (
                 response.status_code in self.RETRYABLE_STATUS_CODES
                 and attempt < self._max_retries
             ):
+                _safe_close(response)
                 time.sleep(0.5 * attempt)
                 continue
 
+            if not pin_public_dns:
+                try:
+                    _consume_requests_response_bounded(response, max_bytes)
+                except ValueError as exc:
+                    _safe_close(response)
+                    raise PostBridgeClientError(str(exc)) from exc
+                except requests.RequestException as exc:
+                    _safe_close(response)
+                    last_exception = exc
+                    if attempt == self._max_retries:
+                        break
+                    time.sleep(0.5 * attempt)
+                    continue
+
+            if response.status_code in expected_statuses:
+                return response
+
+            error_message = self._build_http_error(response)
+            _safe_close(response)
             raise PostBridgeClientError(
-                self._build_http_error(response),
+                error_message,
                 status_code=response.status_code,
             )
 

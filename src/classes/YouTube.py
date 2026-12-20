@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 from utils import *
 from cache import *
+from cache import _write_json_atomic
 from .Tts import TTS
 from llm_provider import generate_text
 from gemini_image import generate_gemini_image_bytes
@@ -898,8 +899,7 @@ class YouTube:
             account_data["videos"] = videos
         videos.append(video)
 
-        with open(cache, "w", encoding="utf-8") as f:
-            f.write(json.dumps(previous_json, ensure_ascii=False))
+        _write_json_atomic(cache, previous_json)
 
     def _split_script_for_subtitles(self, text: str, max_chars: int = 34) -> List[str]:
         """Split a Korean narration script into short subtitle chunks."""

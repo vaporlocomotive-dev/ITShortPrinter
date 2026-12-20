@@ -27,8 +27,12 @@ try:
     import urllib3 as _urllib3_module
 
     _REAL_REQUESTS_GET = _requests_module.get
+    _REAL_REQUESTS_POST = _requests_module.post
+    _REAL_REQUESTS_REQUEST = _requests_module.request
     _REAL_SESSION_CLASS = _requests_module.Session
     _REAL_SESSION_GET = _requests_module.Session.get
+    _REAL_SESSION_POST = _requests_module.Session.post
+    _REAL_SESSION_REQUEST = _requests_module.Session.request
     _REAL_SESSION_SEND = _requests_module.Session.send
     _REAL_RESPONSE_CLASS = _requests_module.Response
 except ImportError:  # pragma: no cover
@@ -36,8 +40,12 @@ except ImportError:  # pragma: no cover
     _RequestsHTTPAdapter = None
     _urllib3_module = None
     _REAL_REQUESTS_GET = None
+    _REAL_REQUESTS_POST = None
+    _REAL_REQUESTS_REQUEST = None
     _REAL_SESSION_CLASS = None
     _REAL_SESSION_GET = None
+    _REAL_SESSION_POST = None
+    _REAL_SESSION_REQUEST = None
     _REAL_SESSION_SEND = None
     _REAL_RESPONSE_CLASS = None
 
@@ -420,12 +428,28 @@ def _is_real_requests_callable(fn) -> bool:
     )
 
 
+def _is_real_requests_method_callable(fn) -> bool:
+    if fn is None or _REAL_REQUESTS_REQUEST is None:
+        return False
+    if fn in (_REAL_REQUESTS_GET, _REAL_REQUESTS_POST, _REAL_REQUESTS_REQUEST):
+        return True
+    func = getattr(fn, "__func__", None)
+    self_obj = getattr(fn, "__self__", None)
+    if func in (_REAL_SESSION_GET, _REAL_SESSION_POST, _REAL_SESSION_REQUEST):
+        return _is_real_requests_session(self_obj)
+    return False
+
+
 def _is_real_requests_session(session) -> bool:
     return (
         _REAL_SESSION_CLASS is not None
         and isinstance(session, _REAL_SESSION_CLASS)
         and getattr(type(session), "get", None) is _REAL_SESSION_GET
         and "get" not in getattr(session, "__dict__", {})
+        and getattr(type(session), "post", None) is _REAL_SESSION_POST
+        and "post" not in getattr(session, "__dict__", {})
+        and getattr(type(session), "request", None) is _REAL_SESSION_REQUEST
+        and "request" not in getattr(session, "__dict__", {})
         and getattr(type(session), "send", None) is _REAL_SESSION_SEND
         and "send" not in getattr(session, "__dict__", {})
     )
@@ -433,7 +457,13 @@ def _is_real_requests_session(session) -> bool:
 
 if _RequestsHTTPAdapter is not None and _urllib3_module is not None:
 
-    class _PinnedHTTPAdapter(_RequestsHTTPAdapter):
+    class _NoProxyHTTPAdapter(_RequestsHTTPAdapter):
+        """HTTPAdapter that disables proxy usage for SSRF-protected requests."""
+
+        def proxy_manager_for(self, proxy, **proxy_kwargs):
+            raise ValueError("Proxies are disabled for SSRF-protected requests")
+
+    class _PinnedHTTPAdapter(_NoProxyHTTPAdapter):
         """HTTPAdapter that pins TCP connections to pre-validated IPs while keeping Host/SNI."""
 
         def __init__(
@@ -445,9 +475,6 @@ if _RequestsHTTPAdapter is not None and _urllib3_module is not None:
             self._expected_host = expected_host
             self._resolved_ips = resolved_ips
             super().__init__(**kwargs)
-
-        def proxy_manager_for(self, proxy, **proxy_kwargs):
-            raise ValueError("Proxies are disabled for SSRF-protected requests")
 
         def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
             super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
@@ -499,7 +526,41 @@ if _RequestsHTTPAdapter is not None and _urllib3_module is not None:
             }
 
 else:  # pragma: no cover
+    _NoProxyHTTPAdapter = None
     _PinnedHTTPAdapter = None
+
+
+def _copy_base_session_config(
+    target_session,
+    base_session,
+    *,
+    strip_sensitive: bool = False,
+) -> None:
+    if base_session is None:
+        return
+    target_session.headers.clear()
+    if isinstance(getattr(base_session, "headers", None), Mapping):
+        for key, value in base_session.headers.items():
+            if strip_sensitive and str(key).lower() in _SENSITIVE_REDIRECT_HEADERS:
+                continue
+            target_session.headers[key] = value
+    target_session.verify = base_session.verify
+    target_session.cert = base_session.cert
+    target_session.params = base_session.params
+    target_session.hooks = base_session.hooks
+    if not strip_sensitive:
+        target_session.cookies.update(base_session.cookies)
+        target_session.auth = base_session.auth
+
+
+def _build_no_proxy_requests_session(*, base_session=None, strip_sensitive: bool = False):
+    tmp_session = _REAL_SESSION_CLASS()
+    adapter = _NoProxyHTTPAdapter()
+    tmp_session.trust_env = False
+    tmp_session.mount("http://", adapter)
+    tmp_session.mount("https://", adapter)
+    _copy_base_session_config(tmp_session, base_session, strip_sensitive=strip_sensitive)
+    return tmp_session, adapter
 
 
 def _build_pinned_requests_session(
@@ -514,22 +575,7 @@ def _build_pinned_requests_session(
     pinned_session.trust_env = False
     pinned_session.mount("http://", adapter)
     pinned_session.mount("https://", adapter)
-
-    if base_session is not None:
-        pinned_session.headers.clear()
-        if isinstance(getattr(base_session, "headers", None), Mapping):
-            for key, value in base_session.headers.items():
-                if strip_sensitive and str(key).lower() in _SENSITIVE_REDIRECT_HEADERS:
-                    continue
-                pinned_session.headers[key] = value
-        pinned_session.verify = base_session.verify
-        pinned_session.cert = base_session.cert
-        pinned_session.params = base_session.params
-        pinned_session.hooks = base_session.hooks
-        if not strip_sensitive:
-            pinned_session.cookies.update(base_session.cookies)
-            pinned_session.auth = base_session.auth
-
+    _copy_base_session_config(pinned_session, base_session, strip_sensitive=strip_sensitive)
     return pinned_session, adapter
 
 
@@ -646,6 +692,129 @@ def _consume_requests_response_bounded(response, max_bytes: int) -> None:
             raise ValueError(
                 f"HTTP response text size {encoded_size} exceeds limit of {max_bytes} bytes"
             )
+
+
+def safe_http_request(
+    method: str,
+    url: str,
+    *,
+    session=None,
+    requester=None,
+    headers: Mapping[str, str] | None = None,
+    params=None,
+    data=None,
+    json=None,
+    timeout: int | float = 60,
+    max_bytes: int = DEFAULT_MAX_HTTP_BYTES,
+    resolve_dns: bool | None = None,
+    allow_private: bool = False,
+    **kwargs,
+):
+    """Send an HTTP(S) request with SSRF validation, DNS pinning, no redirects, and bounded body reads."""
+    extra_kwargs = dict(kwargs)
+    extra_kwargs.pop("allow_redirects", None)
+    extra_kwargs.pop("stream", None)
+
+    req_mod = None
+    if session is not None:
+        use_real_transport = _is_real_requests_session(session)
+        base_session = session if use_real_transport else None
+    elif requester is not None:
+        use_real_transport = _is_real_requests_method_callable(requester)
+        maybe_self = getattr(requester, "__self__", None)
+        base_session = (
+            maybe_self
+            if (use_real_transport and _is_real_requests_session(maybe_self))
+            else None
+        )
+    else:
+        import requests as req_mod
+
+        use_real_transport = _is_real_requests_method_callable(req_mod.request)
+        base_session = None
+
+    common_kwargs: dict = dict(extra_kwargs)
+    if headers is not None:
+        common_kwargs["headers"] = headers
+    if params is not None:
+        common_kwargs["params"] = params
+    if data is not None:
+        common_kwargs["data"] = data
+    if json is not None:
+        common_kwargs["json"] = json
+    if timeout is not None:
+        common_kwargs["timeout"] = timeout
+    common_kwargs["allow_redirects"] = False
+
+    if use_real_transport:
+        tmp_session = None
+        adapter = None
+        try:
+            if allow_private:
+                validated_url = validate_http_url(url)
+                tmp_session, adapter = _build_no_proxy_requests_session(
+                    base_session=base_session,
+                )
+            else:
+                effective_resolve_dns = True if resolve_dns is None else resolve_dns
+                validated_url, resolved_ips = _validate_and_resolve_public_url(
+                    url,
+                    resolve_dns=effective_resolve_dns,
+                )
+                if resolved_ips:
+                    expected_host = _url_origin(validated_url)[1]
+                    tmp_session, adapter = _build_pinned_requests_session(
+                        expected_host,
+                        tuple(resolved_ips),
+                        base_session=base_session,
+                    )
+                else:
+                    tmp_session, adapter = _build_no_proxy_requests_session(
+                        base_session=base_session,
+                    )
+
+            real_kwargs = dict(common_kwargs)
+            real_kwargs["stream"] = True
+            response = tmp_session.request(method, validated_url, **real_kwargs)
+            status_code = getattr(response, "status_code", None)
+            if isinstance(status_code, int) and 300 <= status_code < 400:
+                _safe_close(response)
+                return response
+            try:
+                _consume_requests_response_bounded(response, max_bytes)
+            except Exception:
+                _safe_close(response)
+                raise
+            return response
+        finally:
+            if tmp_session is not None:
+                _safe_close(tmp_session)
+            if adapter is not None:
+                _safe_close(adapter)
+
+    if allow_private:
+        validated_url = validate_http_url(url)
+    else:
+        validated_url = validate_public_http_url(
+            url,
+            resolve_dns=(False if resolve_dns is None else resolve_dns),
+        )
+
+    if requester is not None:
+        response = requester(validated_url, **common_kwargs)
+    elif session is not None:
+        response = session.request(method, validated_url, **common_kwargs)
+    else:
+        response = req_mod.request(method, validated_url, **common_kwargs)
+
+    status_code = getattr(response, "status_code", None)
+    if not (isinstance(status_code, int) and 300 <= status_code < 400):
+        try:
+            _consume_requests_response_bounded(response, max_bytes)
+        except Exception:
+            _safe_close(response)
+            raise
+    return response
 
 
 def safe_http_get(
@@ -1012,14 +1181,48 @@ def _validate_zip_member(info: zipfile.ZipInfo, dest_root: Path) -> tuple[Path, 
                 f"Refusing Windows reserved device name in ZIP archive: {name!r}"
             )
 
-    target_path = (dest_root / Path(*parts)).resolve()
-    if not target_path.is_relative_to(dest_root):
+    lexical_target = dest_root / Path(*parts)
+    resolved_target = lexical_target.resolve()
+    if not resolved_target.is_relative_to(dest_root):
         raise ValueError(f"ZIP entry escapes destination directory: {name!r}")
 
-    if not is_dir and target_path == dest_root:
+    if not is_dir and (lexical_target == dest_root or resolved_target == dest_root):
         raise ValueError(f"Unsafe ZIP entry target: {name!r}")
 
-    return target_path, is_dir
+    return lexical_target, is_dir
+
+
+def _check_dest_collisions(
+    dest_root: Path,
+    selected_dirs: Sequence[Path],
+    target_paths: Sequence[Path],
+) -> None:
+    """Reject pre-existing symlink/junction and file/dir type collisions inside dest_root."""
+    for dir_target in selected_dirs:
+        if _is_reparse_or_symlink(dir_target):
+            raise ValueError(f"ZIP directory entry collides with symlink or junction: {dir_target}")
+        if dir_target.exists() and not dir_target.is_dir():
+            raise ValueError(f"ZIP directory entry collides with existing file: {dir_target}")
+        parent = dir_target.parent
+        while parent != dest_root and parent != parent.parent:
+            if _is_reparse_or_symlink(parent):
+                raise ValueError(f"ZIP directory parent collides with symlink or junction: {parent}")
+            if parent.exists() and not parent.is_dir():
+                raise ValueError(f"ZIP directory parent collides with existing file: {parent}")
+            parent = parent.parent
+
+    for target_path in target_paths:
+        if _is_reparse_or_symlink(target_path):
+            raise ValueError(f"ZIP file entry collides with symlink or junction: {target_path}")
+        if target_path.exists() and target_path.is_dir():
+            raise ValueError(f"ZIP file entry collides with existing directory: {target_path}")
+        parent = target_path.parent
+        while parent != dest_root and parent != parent.parent:
+            if _is_reparse_or_symlink(parent):
+                raise ValueError(f"ZIP file parent collides with symlink or junction: {parent}")
+            if parent.exists() and not parent.is_dir():
+                raise ValueError(f"ZIP file parent collides with existing file: {parent}")
+            parent = parent.parent
 
 
 def safe_extract_zip(
@@ -1037,14 +1240,19 @@ def safe_extract_zip(
             f"ZIP archive entry count {len(infolist)} exceeds maximum allowed ({max_entries})"
         )
 
-    dest_root = Path(dest_dir).resolve()
+    dest_input = Path(dest_dir)
+    if _is_reparse_or_symlink(dest_input):
+        raise ValueError(f"Refusing to extract ZIP into symlink or junction directory: {dest_input}")
+    dest_root = dest_input.resolve()
     validated = [
         (info, *_validate_zip_member(info, dest_root))
         for info in infolist
     ]
 
     selected_dirs: list[Path] = []
+    seen_dir_keys: set[str] = set()
     selected_files: list[tuple[zipfile.ZipInfo, Path, Path]] = []
+    archive_file_keys: set[str] = set()
     for info, target_path, is_dir in validated:
         if allowed_extensions is not None:
             if is_dir:
@@ -1054,11 +1262,36 @@ def safe_extract_zip(
                 continue
         elif is_dir:
             if target_path != dest_root:
-                selected_dirs.append(target_path)
+                dir_key = os.path.normcase(str(target_path))
+                if dir_key not in seen_dir_keys:
+                    seen_dir_keys.add(dir_key)
+                    selected_dirs.append(target_path)
             continue
+
+        file_key = os.path.normcase(str(target_path))
+        if file_key in archive_file_keys:
+            raise ValueError(f"Duplicate ZIP file entry: {info.filename!r}")
+        archive_file_keys.add(file_key)
 
         rel_path = target_path.relative_to(dest_root)
         selected_files.append((info, target_path, rel_path))
+
+    archive_dir_keys: set[str] = set()
+    for dir_target in selected_dirs:
+        archive_dir_keys.add(os.path.normcase(str(dir_target)))
+        parent = dir_target.parent
+        while parent != dest_root and parent != parent.parent:
+            archive_dir_keys.add(os.path.normcase(str(parent)))
+            parent = parent.parent
+
+    for _info, target_path, _rel_path in selected_files:
+        parent = target_path.parent
+        while parent != dest_root and parent != parent.parent:
+            archive_dir_keys.add(os.path.normcase(str(parent)))
+            parent = parent.parent
+
+    if archive_file_keys & archive_dir_keys:
+        raise ValueError("ZIP archive contains conflicting file and directory entries")
 
     declared_total = 0
     for info, _target_path, _rel_path in selected_files:
@@ -1074,6 +1307,9 @@ def safe_extract_zip(
 
     if not selected_files and not selected_dirs:
         return []
+
+    target_paths = [target_path for _info, target_path, _rel_path in selected_files]
+    _check_dest_collisions(dest_root, selected_dirs, target_paths)
 
     dest_root.mkdir(parents=True, exist_ok=True)
     extracted: list[Path] = []
@@ -1104,23 +1340,7 @@ def safe_extract_zip(
                     dst.write(chunk)
             staged_targets[target_path] = staged_path
 
-        for dir_target in selected_dirs:
-            if dir_target.exists() and not dir_target.is_dir():
-                raise ValueError(f"ZIP directory entry collides with existing file: {dir_target}")
-            parent = dir_target.parent
-            while parent != dest_root and parent != parent.parent:
-                if parent.exists() and not parent.is_dir():
-                    raise ValueError(f"ZIP directory parent collides with existing file: {parent}")
-                parent = parent.parent
-
-        for target_path in staged_targets:
-            if target_path.exists() and target_path.is_dir():
-                raise ValueError(f"ZIP file entry collides with existing directory: {target_path}")
-            parent = target_path.parent
-            while parent != dest_root and parent != parent.parent:
-                if parent.exists() and not parent.is_dir():
-                    raise ValueError(f"ZIP file parent collides with existing file: {parent}")
-                parent = parent.parent
+        _check_dest_collisions(dest_root, selected_dirs, list(staged_targets))
 
         for dir_target in selected_dirs:
             dir_target.mkdir(parents=True, exist_ok=True)

@@ -5,6 +5,7 @@ import io
 import json
 import os
 import socket
+import ssl
 import sys
 import tempfile
 import threading
@@ -13,11 +14,13 @@ import types
 import unittest
 import urllib.error
 import urllib.request
+import warnings
 import zipfile
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import requests
+import urllib3
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = PROJECT_ROOT / "src"
@@ -46,12 +49,49 @@ import llm_provider
 import utils
 
 
-def _build_zip_bytes(entries: list[tuple[str, bytes]]) -> bytes:
+def _build_zip_bytes(entries: list[tuple[str, bytes | None]]) -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
         for name, data in entries:
-            zf.writestr(zipfile.ZipInfo(name), data)
+            zf.writestr(zipfile.ZipInfo(name), b"" if data is None else data)
     return buf.getvalue()
+
+
+def _serve_single_http_response(
+    server_sock: socket.socket,
+    raw_response: bytes,
+    captured_requests: list[bytes],
+) -> None:
+    try:
+        server_sock.settimeout(5.0)
+        chunks: list[bytes] = []
+        raw = b""
+        while b"\r\n\r\n" not in raw:
+            chunk = server_sock.recv(4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            raw = b"".join(chunks)
+        header_block, _, remainder = raw.partition(b"\r\n\r\n")
+        content_length = 0
+        for line in header_block.split(b"\r\n")[1:]:
+            if line.lower().startswith(b"content-length:"):
+                content_length = int(line.split(b":", 1)[1].strip())
+                break
+        body = remainder
+        while len(body) < content_length:
+            chunk = server_sock.recv(4096)
+            if not chunk:
+                break
+            body += chunk
+        captured_requests.append(header_block + b"\r\n\r\n" + body)
+        server_sock.sendall(raw_response)
+        try:
+            server_sock.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+    finally:
+        server_sock.close()
 
 
 def _public_addrinfo(*_args, **_kwargs):
@@ -223,6 +263,98 @@ class UtilsDnsPinningAndProxyTests(unittest.TestCase):
 
         self.assertEqual(captured_connect, [(("93.184.216.34",), 443)])
         self.assertEqual(captured_sni, ["sni-target.example"])
+
+    def test_pinned_requests_https_adapter_verifies_sni_cert_reqs_host_ip_and_ignores_proxy(self) -> None:
+        raw_http_ok = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: text/plain\r\n"
+            b"Content-Length: 8\r\n"
+            b"Connection: close\r\n"
+            b"\r\n"
+            b"https-ok"
+        )
+        scenarios = [
+            (
+                "safe_http_get",
+                lambda: utils.safe_http_get("https://secure.example.com/ok", timeout=5),
+                b"GET /ok HTTP/1.1",
+            ),
+            (
+                "safe_http_request_post",
+                lambda: utils.safe_http_request(
+                    "POST",
+                    "https://secure.example.com/v1",
+                    json={"ping": True},
+                    timeout=5,
+                ),
+                b"POST /v1 HTTP/1.1",
+            ),
+        ]
+
+        for label, invoker, expected_request_line in scenarios:
+            with self.subTest(case=label):
+                dns_calls = 0
+                captured_connects: list[tuple[tuple[str, ...], int]] = []
+                captured_tls: list[tuple[str | None, object]] = []
+                captured_requests: list[bytes] = []
+                server_threads: list[threading.Thread] = []
+
+                def single_getaddrinfo(_host, port, *_args, **_kwargs):
+                    nonlocal dns_calls
+                    dns_calls += 1
+                    if dns_calls > 1:
+                        raise AssertionError("socket.getaddrinfo must be called only once")
+                    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+                def fake_connect_pinned(resolved_ips, port, **_kwargs):
+                    captured_connects.append((tuple(resolved_ips), port))
+                    client_sock, server_sock = socket.socketpair()
+                    thread = threading.Thread(
+                        target=_serve_single_http_response,
+                        args=(server_sock, raw_http_ok, captured_requests),
+                        daemon=True,
+                    )
+                    thread.start()
+                    server_threads.append(thread)
+                    return client_sock
+
+                def fake_ssl_wrap(*, sock, cert_reqs=None, server_hostname=None, **_kwargs):
+                    captured_tls.append((server_hostname, cert_reqs))
+                    return urllib3.connection._WrappedAndVerifiedSocket(
+                        socket=sock,
+                        is_verified=True,
+                    )
+
+                with patch.dict(
+                    os.environ,
+                    {"HTTP_PROXY": "http://127.0.0.1:1", "HTTPS_PROXY": "http://127.0.0.1:1"},
+                    clear=False,
+                ), patch("utils.socket.getaddrinfo", side_effect=single_getaddrinfo), patch(
+                    "utils._connect_pinned_ips", side_effect=fake_connect_pinned
+                ), patch(
+                    "urllib3.connection._ssl_wrap_socket_and_match_hostname",
+                    side_effect=fake_ssl_wrap,
+                ):
+                    resp = invoker()
+
+                for thread in server_threads:
+                    thread.join(timeout=2)
+
+                self.assertEqual(dns_calls, 1)
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(resp.content, b"https-ok")
+                self.assertEqual(captured_connects, [(("93.184.216.34",), 443)])
+                self.assertEqual(len(captured_tls), 1)
+                seen_sni, seen_cert_reqs = captured_tls[0]
+                self.assertEqual(seen_sni, "secure.example.com")
+                self.assertEqual(
+                    urllib3.util.ssl_.resolve_cert_reqs(seen_cert_reqs),
+                    ssl.CERT_REQUIRED,
+                )
+                self.assertEqual(len(captured_requests), 1)
+                raw_req = captured_requests[0]
+                self.assertTrue(raw_req.startswith(expected_request_line + b"\r\n"))
+                self.assertIn(b"\r\nhost: secure.example.com\r\n", raw_req.lower())
 
 
 class UtilsRedirectHeaderStrippingTests(unittest.TestCase):
@@ -427,6 +559,72 @@ class UtilsZipAndSongsSecurityTests(unittest.TestCase):
             self.assertFalse((dest_dir2 / "alpha.mp3").exists())
             self.assertTrue((dest_dir2 / "blocker").is_file())
 
+    def test_safe_extract_zip_rejects_intra_archive_collisions_duplicates_and_preexisting_symlinks(self) -> None:
+        intra_cases = [
+            ("dir_then_file_same_name", [("a.mp3", b"a"), ("sub/", None), ("sub", b"b")]),
+            ("file_then_nested_child", [("a.mp3", b"a"), ("sub", b"b"), ("sub/child.mp3", b"c")]),
+            ("duplicate_file_entry", [("a.mp3", b"1"), ("a.mp3", b"2")]),
+        ]
+        for label, entries in intra_cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmpdir:
+                dest_dir = Path(tmpdir) / "nonexistent_dest"
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    raw_zip = _build_zip_bytes(entries)
+                with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
+                    with self.assertRaises(ValueError):
+                        utils.safe_extract_zip(zf, dest_dir)
+                self.assertFalse(dest_dir.exists())
+
+                existing_dest = Path(tmpdir) / "existing_dest"
+                existing_dest.mkdir()
+                sentinel = existing_dest / "keep.txt"
+                sentinel.write_bytes(b"keep")
+                with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
+                    with self.assertRaises(ValueError):
+                        utils.safe_extract_zip(zf, existing_dest)
+                self.assertEqual([p.name for p in existing_dest.iterdir()], ["keep.txt"])
+                self.assertEqual(sentinel.read_bytes(), b"keep")
+
+        # Pre-existing symlink collision on target file or intermediate parent leaves dest_dir untouched
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dest_dir = Path(tmpdir) / "symlink_dest"
+            dest_dir.mkdir()
+            fake_link_file = dest_dir / "link.mp3"
+            fake_link_file.write_bytes(b"orig-link")
+            fake_link_dir = dest_dir / "link_dir"
+            fake_link_dir.mkdir()
+
+            orig_is_symlink = Path.is_symlink
+
+            def fake_is_symlink(self_path: Path) -> bool:
+                if self_path.name in {"link.mp3", "link_dir"}:
+                    return True
+                return orig_is_symlink(self_path)
+
+            file_collision_zip = _build_zip_bytes([("alpha.mp3", b"a"), ("link.mp3", b"overwrite")])
+            parent_collision_zip = _build_zip_bytes([("alpha.mp3", b"a"), ("link_dir/track.mp3", b"nested")])
+
+            with patch.object(Path, "is_symlink", autospec=True, side_effect=fake_is_symlink), patch.object(
+                utils.tempfile,
+                "TemporaryDirectory",
+                side_effect=AssertionError("staging must not start on pre-existing symlink collision"),
+            ):
+                with zipfile.ZipFile(io.BytesIO(file_collision_zip), "r") as zf:
+                    with self.assertRaises(ValueError):
+                        utils.safe_extract_zip(zf, dest_dir)
+                with zipfile.ZipFile(io.BytesIO(parent_collision_zip), "r") as zf:
+                    with self.assertRaises(ValueError):
+                        utils.safe_extract_zip(zf, dest_dir)
+                # dest_dir itself being a symlink/junction must be rejected before resolve/mkdir
+                with zipfile.ZipFile(io.BytesIO(file_collision_zip), "r") as zf:
+                    with self.assertRaises(ValueError):
+                        utils.safe_extract_zip(zf, fake_link_dir)
+
+            self.assertFalse((dest_dir / "alpha.mp3").exists())
+            self.assertEqual(fake_link_file.read_bytes(), b"orig-link")
+            self.assertEqual(list(fake_link_dir.iterdir()), [])
+
     def test_list_song_files_recursive_flac_and_skips_symlinks_and_junctions(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             songs_dir = Path(tmpdir) / "Songs"
@@ -590,6 +788,153 @@ class LlmAndGeminiImageSecurityTests(unittest.TestCase):
             }
         )
         self.assertEqual(extracted, b"png-bytes")
+
+    def test_gemini_text_and_image_real_requests_block_metadata_dns_ignore_proxy_and_enforce_max_bytes(self) -> None:
+        metadata_addrinfo = lambda *_a, **_kw: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 443))
+        ]
+
+        # 1. Real requests.post + DNS resolving to 169.254.169.254 blocks before TCP connect
+        with patch.object(llm_provider, "requests", requests), patch.object(
+            gemini_image, "requests", requests
+        ), patch.object(llm_provider, "get_nanobanana2_api_key", return_value="secret-key"), patch.object(
+            llm_provider,
+            "get_nanobanana2_api_base_url",
+            return_value="https://generativelanguage.googleapis.com/v1beta",
+        ), patch("utils.socket.getaddrinfo", side_effect=metadata_addrinfo), patch(
+            "utils._connect_pinned_ips",
+            side_effect=AssertionError("TCP connection must not be attempted for metadata IP"),
+        ):
+            with self.assertRaises(ValueError):
+                llm_provider._generate_text_with_gemini("hi", "gemini-2.5-flash")
+            with self.assertRaises(ValueError):
+                gemini_image.generate_gemini_image_bytes(
+                    "prompt",
+                    "secret-key",
+                    "https://generativelanguage.googleapis.com/v1beta",
+                    "gemini-2.5-flash-image",
+                )
+
+        # 2. Real requests.post ignores HTTPS_PROXY and succeeds over pinned HTTPS transport
+        text_body = json.dumps(
+            {"candidates": [{"content": {"parts": [{"text": "pinned gemini reply"}]}}]}
+        ).encode("utf-8")
+        png_bytes = b"\x89PNG\r\n\x1a\npinned-img"
+        image_body = json.dumps(
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "inlineData": {
+                                        "mimeType": "image/png",
+                                        "data": base64.b64encode(png_bytes).decode("ascii"),
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        ).encode("utf-8")
+        oversized_body = b'{"candidates": [{"text": "' + (b"A" * 512) + b'"}]}'
+
+        def _make_raw_response(body: bytes, *, include_content_length: bool = True) -> bytes:
+            headers = [
+                b"HTTP/1.1 200 OK",
+                b"Content-Type: application/json",
+                b"Connection: close",
+            ]
+            if include_content_length:
+                headers.append(f"Content-Length: {len(body)}".encode("ascii"))
+            return b"\r\n".join(headers) + b"\r\n\r\n" + body
+
+        def _run_with_pinned_response(raw_response: bytes, fn):
+            captured_requests: list[bytes] = []
+            server_threads: list[threading.Thread] = []
+
+            def fake_connect_pinned(_ips, _port, **_kwargs):
+                client_sock, server_sock = socket.socketpair()
+                thread = threading.Thread(
+                    target=_serve_single_http_response,
+                    args=(server_sock, raw_response, captured_requests),
+                    daemon=True,
+                )
+                thread.start()
+                server_threads.append(thread)
+                return client_sock
+
+            def fake_ssl_wrap(*, sock, **_kwargs):
+                return urllib3.connection._WrappedAndVerifiedSocket(
+                    socket=sock,
+                    is_verified=True,
+                )
+
+            try:
+                with patch.dict(
+                    os.environ,
+                    {"HTTP_PROXY": "http://127.0.0.1:1", "HTTPS_PROXY": "http://127.0.0.1:1"},
+                    clear=False,
+                ), patch.object(llm_provider, "requests", requests), patch.object(
+                    gemini_image, "requests", requests
+                ), patch.object(
+                    llm_provider, "get_nanobanana2_api_key", return_value="secret-key"
+                ), patch.object(
+                    llm_provider,
+                    "get_nanobanana2_api_base_url",
+                    return_value="https://generativelanguage.googleapis.com/v1beta",
+                ), patch("utils.socket.getaddrinfo", side_effect=_public_addrinfo), patch(
+                    "utils._connect_pinned_ips", side_effect=fake_connect_pinned
+                ), patch(
+                    "urllib3.connection._ssl_wrap_socket_and_match_hostname",
+                    side_effect=fake_ssl_wrap,
+                ):
+                    return fn(), captured_requests
+            finally:
+                for thread in server_threads:
+                    thread.join(timeout=2)
+
+        text_result, text_reqs = _run_with_pinned_response(
+            _make_raw_response(text_body),
+            lambda: llm_provider._generate_text_with_gemini("hi", "gemini-2.5-flash"),
+        )
+        self.assertEqual(text_result, "pinned gemini reply")
+        self.assertEqual(len(text_reqs), 1)
+        self.assertIn(b"host: generativelanguage.googleapis.com", text_reqs[0].lower())
+
+        image_result, image_reqs = _run_with_pinned_response(
+            _make_raw_response(image_body),
+            lambda: gemini_image.generate_gemini_image_bytes(
+                "prompt",
+                "secret-key",
+                "https://generativelanguage.googleapis.com/v1beta",
+                "gemini-2.5-flash-image",
+            ),
+        )
+        self.assertEqual(image_result, png_bytes)
+        self.assertEqual(len(image_reqs), 1)
+        self.assertIn(b"host: generativelanguage.googleapis.com", image_reqs[0].lower())
+
+        # 3. Oversized response (> max_bytes) rejected on real requests.post path
+        with patch.object(llm_provider, "DEFAULT_MAX_HTTP_BYTES", 128), patch.object(
+            gemini_image, "DEFAULT_MAX_HTTP_BYTES", 128
+        ):
+            with self.assertRaises(ValueError):
+                _run_with_pinned_response(
+                    _make_raw_response(oversized_body, include_content_length=False),
+                    lambda: llm_provider._generate_text_with_gemini("hi", "gemini-2.5-flash"),
+                )
+            with self.assertRaises(ValueError):
+                _run_with_pinned_response(
+                    _make_raw_response(oversized_body, include_content_length=False),
+                    lambda: gemini_image.generate_gemini_image_bytes(
+                        "prompt",
+                        "secret-key",
+                        "https://generativelanguage.googleapis.com/v1beta",
+                        "gemini-2.5-flash-image",
+                    ),
+                )
 
 
 class ConfigHardeningTests(unittest.TestCase):

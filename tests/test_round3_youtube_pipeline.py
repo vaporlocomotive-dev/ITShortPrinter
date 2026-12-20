@@ -527,6 +527,61 @@ class YouTubeCoreRound3Tests(unittest.TestCase):
                 yt.combine()
         fake_sub.close.assert_called_once()
 
+    def test_add_video_atomic_write_preserves_existing_cache_on_errors(self):
+        import json
+        from classes.YouTube import YouTube
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mp_dir = Path(tmpdir) / ".mp"
+            mp_dir.mkdir(parents=True)
+            cache_path = mp_dir / "youtube.json"
+            original_payload = {
+                "accounts": [
+                    {
+                        "id": "acc-1",
+                        "nickname": "local",
+                        "firefox_profile": "",
+                        "niche": "IT News",
+                        "language": "Korean",
+                        "videos": [{"title": "기존 쇼츠", "url": "https://youtu.be/old"}],
+                    }
+                ]
+            }
+            original_text = json.dumps(original_payload, indent=4, ensure_ascii=False)
+            cache_path.write_text(original_text, encoding="utf-8")
+
+            yt = YouTube.for_local_generation(niche="IT News", language="Korean")
+            yt._account_uuid = "acc-1"
+
+            # 1. Serialization failure (TypeError) must not truncate or corrupt existing cache
+            with patch("classes.YouTube.get_youtube_cache_path", return_value=str(cache_path)):
+                with self.assertRaises(TypeError):
+                    yt.add_video({"title": "직렬화 실패", "bad": object()})
+
+            self.assertEqual(cache_path.read_text(encoding="utf-8"), original_text)
+            self.assertEqual([p.name for p in mp_dir.iterdir()], ["youtube.json"])
+
+            # 2. os.replace failure must preserve existing cache and clean up temp file
+            with patch("classes.YouTube.get_youtube_cache_path", return_value=str(cache_path)), patch(
+                "cache.os.replace", side_effect=OSError("disk replace failure")
+            ):
+                with self.assertRaisesRegex(OSError, "disk replace failure"):
+                    yt.add_video({"title": "교체 실패", "url": "https://youtu.be/fail"})
+
+            self.assertEqual(cache_path.read_text(encoding="utf-8"), original_text)
+            self.assertEqual([p.name for p in mp_dir.iterdir()], ["youtube.json"])
+
+            # 3. Normal write appends atomically and preserves UTF-8 Korean text
+            with patch("classes.YouTube.get_youtube_cache_path", return_value=str(cache_path)):
+                yt.add_video({"title": "새 쇼츠", "url": "https://youtu.be/new"})
+
+            saved = json.loads(cache_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                [v["title"] for v in saved["accounts"][0]["videos"]],
+                ["기존 쇼츠", "새 쇼츠"],
+            )
+            self.assertEqual([p.name for p in mp_dir.iterdir()], ["youtube.json"])
+
 
 class YouTubeContentRound3Tests(unittest.TestCase):
     def test_normalize_news_article_coerces_none_and_non_list_fields(self):

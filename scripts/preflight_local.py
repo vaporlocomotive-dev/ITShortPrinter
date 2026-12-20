@@ -29,10 +29,9 @@ from config import (  # noqa: E402
     get_text_provider,
     load_env_file,
 )
-from utils import validate_http_url, validate_public_http_url  # noqa: E402
+import utils  # noqa: E402
 
 MAX_PREFLIGHT_RESPONSE_BYTES = 1024 * 1024  # 1 MiB
-_STREAM_CHUNK_SIZE = 64 * 1024
 
 
 def ok(msg: str) -> None:
@@ -57,38 +56,29 @@ def _fetch_bounded_response(
     if requests is None:
         raise RuntimeError("requests is not installed")
 
-    if allow_private:
-        validate_http_url(url)
-    else:
-        validate_public_http_url(url, resolve_dns=False)
-
-    response = requests.get(
+    response = utils.safe_http_request(
+        "GET",
         url,
+        requester=requests.get,
         timeout=timeout,
-        allow_redirects=False,
-        stream=True,
+        max_bytes=max_bytes,
+        allow_private=allow_private,
     )
     try:
-        chunks: list[bytes] = []
-        total = 0
-        for chunk in response.iter_content(chunk_size=_STREAM_CHUNK_SIZE):
-            if not chunk:
-                continue
-            chunk_bytes = chunk.encode("utf-8") if isinstance(chunk, str) else bytes(chunk)
-            total += len(chunk_bytes)
-            if total > max_bytes:
-                raise ValueError(
-                    f"Response body exceeded maximum allowed size of {max_bytes} bytes"
-                )
-            chunks.append(chunk_bytes)
-        return int(response.status_code), b"".join(chunks)
+        status_code = int(response.status_code)
+        if 300 <= status_code < 400:
+            raise ValueError(
+                f"Preflight request received unexpected redirect HTTP {status_code}"
+            )
+        raw_content = getattr(response, "content", None)
+        if isinstance(raw_content, (bytes, bytearray)):
+            body = bytes(raw_content)
+        else:
+            raw_text = getattr(response, "text", "")
+            body = raw_text.encode("utf-8") if isinstance(raw_text, str) else b""
+        return status_code, body
     finally:
-        close_fn = getattr(response, "close", None)
-        if callable(close_fn):
-            try:
-                close_fn()
-            except Exception:
-                pass
+        utils._safe_close(response)
 
 
 def check_url(

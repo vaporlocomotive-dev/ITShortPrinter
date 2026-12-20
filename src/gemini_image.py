@@ -3,7 +3,7 @@ from __future__ import annotations
 import base64
 import re
 
-from utils import validate_public_http_url
+from utils import DEFAULT_MAX_HTTP_BYTES, safe_http_request, validate_public_http_url
 
 try:
     import requests
@@ -98,12 +98,14 @@ def generate_gemini_image_bytes(
     validated_base_url = validate_public_http_url(base_url, resolve_dns=False).rstrip("/")
     normalized_model = _validate_gemini_model_name(model)
     endpoint = f"{validated_base_url}/models/{normalized_model}:generateContent"
-    response = requests.post(
+    response = safe_http_request(
+        "POST",
         endpoint,
         headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
         json=build_gemini_image_payload(prompt, aspect_ratio),
         timeout=timeout,
-        allow_redirects=False,
+        max_bytes=DEFAULT_MAX_HTTP_BYTES,
+        requester=requests.post,
     )
     status_code = getattr(response, "status_code", None)
     if isinstance(status_code, int) and 300 <= status_code < 400:

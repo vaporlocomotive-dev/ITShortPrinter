@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+import http.server
 import importlib
 import importlib.util
+import io
 import json
 import os
+import socket
 import sqlite3
+import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -263,6 +268,290 @@ class PostBridgeRound3Tests(unittest.TestCase):
             with self.assertRaises(PostBridgeClientError):
                 client.upload_media(str(media_file))
             self.assertEqual(session.request.call_count, 1)
+
+    def test_default_session_disables_trust_env_and_api_request_rejects_oversized_response(self) -> None:
+        import utils
+        from classes.PostBridge import PostBridge, PostBridgeClientError
+
+        default_client = PostBridge("secret")
+        self.assertIsInstance(default_client._session, requests.Session)
+        self.assertFalse(default_client._session.trust_env)
+
+        # Oversized API response on mock session (streaming chunks > DEFAULT_MAX_HTTP_BYTES)
+        big_chunk = b"a" * (1024 * 1024)
+        oversized_resp = _MockResponse(200, chunks=[big_chunk] * 26)
+        mock_session = Mock()
+        mock_session.request.return_value = oversized_resp
+        with self.assertRaises(PostBridgeClientError) as ctx:
+            PostBridge("secret", session=mock_session, max_retries=1).list_social_accounts()
+        self.assertIn("exceeded maximum", str(ctx.exception))
+        self.assertTrue(oversized_resp.closed)
+
+        # Oversized API response on real requests.Session (Content-Length > DEFAULT_MAX_HTTP_BYTES)
+        seen_stream_flags: list[bool] = []
+
+        class _OversizedApiAdapter(requests.adapters.BaseAdapter):
+            def send(self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None):
+                seen_stream_flags.append(bool(stream))
+                resp = requests.Response()
+                resp.status_code = 200
+                resp.url = request.url
+                resp.headers["Content-Length"] = str(utils.DEFAULT_MAX_HTTP_BYTES + 1)
+                resp.raw = io.BytesIO(b"small")
+                return resp
+
+            def close(self):
+                pass
+
+        real_session = requests.Session()
+        real_session.trust_env = False
+        real_session.mount("https://api.post-bridge.com/", _OversizedApiAdapter())
+        with self.assertRaises(PostBridgeClientError) as ctx_real:
+            PostBridge("secret", session=real_session, max_retries=1).list_social_accounts()
+        self.assertIn("exceed", str(ctx_real.exception))
+        self.assertEqual(seen_stream_flags, [True])
+
+        # Mid-stream RequestException on pin_public_dns=False retries and wraps in PostBridgeClientError
+        stream_err_attempts = {"count": 0}
+
+        class _FlakyStreamResponse:
+            status_code = 200
+            headers: dict[str, str] = {}
+            closed = False
+
+            def iter_content(self, chunk_size=65536):
+                stream_err_attempts["count"] += 1
+                raise requests.exceptions.ChunkedEncodingError("stream dropped")
+
+            def close(self):
+                self.closed = True
+
+        flaky_session = Mock()
+        flaky_resp1 = _FlakyStreamResponse()
+        flaky_resp2 = _MockResponse(200, {"data": [{"id": 7}], "meta": {"next": None}})
+        flaky_session.request.side_effect = [flaky_resp1, flaky_resp2]
+        with patch("classes.PostBridge.time.sleep") as sleep_mock:
+            accounts = PostBridge("secret", session=flaky_session, max_retries=2).list_social_accounts()
+        self.assertEqual([a["id"] for a in accounts], [7])
+        self.assertEqual(stream_err_attempts["count"], 1)
+        self.assertTrue(flaky_resp1.closed)
+        sleep_mock.assert_called_once()
+
+        # Exhausted mid-stream RequestException wraps into PostBridgeClientError
+        always_fail_resp = _FlakyStreamResponse()
+        fail_session = Mock()
+        fail_session.request.return_value = always_fail_resp
+        with patch("classes.PostBridge.time.sleep"):
+            with self.assertRaises(PostBridgeClientError) as fail_ctx:
+                PostBridge("secret", session=fail_session, max_retries=2).list_social_accounts()
+        self.assertIn("stream dropped", str(fail_ctx.exception))
+        self.assertTrue(always_fail_resp.closed)
+        self.assertIn("Content-Length", str(ctx_real.exception))
+
+    def test_upload_media_real_session_blocks_private_dns_before_connect(self) -> None:
+        import utils
+        from classes.PostBridge import PostBridge, PostBridgeClientError
+
+        class _CreateUploadUrlAdapter(requests.adapters.BaseAdapter):
+            def __init__(self, upload_url: str) -> None:
+                self._upload_url = upload_url
+
+            def send(self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None):
+                payload = json.dumps(
+                    {"media_id": "m-dns", "upload_url": self._upload_url}
+                ).encode("utf-8")
+                resp = requests.Response()
+                resp.status_code = 200
+                resp.url = request.url
+                resp.headers["Content-Type"] = "application/json"
+                resp.headers["Content-Length"] = str(len(payload))
+                resp.raw = io.BytesIO(payload)
+                return resp
+
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            media_file = Path(tmpdir) / "clip.mp4"
+            media_file.write_bytes(b"video-bytes")
+
+            session = requests.Session()
+            session.trust_env = False
+            session.mount(
+                "https://api.post-bridge.com/",
+                _CreateUploadUrlAdapter("https://169-254.example/upload"),
+            )
+            client = PostBridge("secret", session=session, max_retries=1)
+
+            def private_getaddrinfo(_host, port, *_args, **_kwargs):
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", port))]
+
+            with patch.object(utils.socket, "getaddrinfo", side_effect=private_getaddrinfo), patch.object(
+                utils,
+                "_connect_pinned_ips",
+                side_effect=AssertionError("must not connect to private IP"),
+            ), patch.object(
+                socket,
+                "socket",
+                side_effect=AssertionError("must not open raw socket"),
+            ):
+                with self.assertRaises(PostBridgeClientError) as ctx:
+                    client.upload_media(str(media_file))
+
+            self.assertIn("169.254.169.254", str(ctx.exception))
+
+    def test_upload_media_real_session_uses_pinned_adapter_sni_ignores_proxy_and_caps_response(self) -> None:
+        import utils
+        from classes.PostBridge import PostBridge, PostBridgeClientError
+
+        class _CreateUploadUrlAdapter(requests.adapters.BaseAdapter):
+            def __init__(self, upload_url: str) -> None:
+                self._upload_url = upload_url
+
+            def send(self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None):
+                payload = json.dumps(
+                    {"media_id": "m-pinned", "upload_url": self._upload_url}
+                ).encode("utf-8")
+                resp = requests.Response()
+                resp.status_code = 200
+                resp.url = request.url
+                resp.headers["Content-Type"] = "application/json"
+                resp.headers["Content-Length"] = str(len(payload))
+                resp.raw = io.BytesIO(payload)
+                return resp
+
+            def close(self):
+                pass
+
+        class _FakeTLSSocket:
+            def __init__(self, raw_sock: socket.socket) -> None:
+                self._raw_sock = raw_sock
+
+            def selected_alpn_protocol(self):
+                return "http/1.1"
+
+            def version(self):
+                return "TLSv1.3"
+
+            def getpeercert(self, binary_form: bool = False):
+                return b"" if binary_form else {}
+
+            def __getattr__(self, name: str):
+                return getattr(self._raw_sock, name)
+
+        server_state = {"oversized": False, "hosts": [], "bodies": []}
+
+        class _UploadHandler(http.server.BaseHTTPRequestHandler):
+            def do_PUT(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length)
+                server_state["hosts"].append(self.headers.get("Host", ""))
+                server_state["bodies"].append(body)
+                if server_state["oversized"]:
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(utils.DEFAULT_MAX_HTTP_BYTES + 1024))
+                    self.end_headers()
+                    return
+                resp_body = b"uploaded"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(resp_body)))
+                self.end_headers()
+                self.wfile.write(resp_body)
+
+            def log_message(self, _format, *_args):
+                return
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _UploadHandler)
+        server_port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                media_file = Path(tmpdir) / "clip.mp4"
+                media_file.write_bytes(b"video-bytes")
+
+                session = requests.Session()
+                session.trust_env = False
+                session.mount(
+                    "https://api.post-bridge.com/",
+                    _CreateUploadUrlAdapter("https://uploads.example.com/put"),
+                )
+                client = PostBridge("secret", session=session, max_retries=1)
+
+                dns_calls = {"count": 0}
+                pinned_connects: list[tuple[tuple[str, ...], int]] = []
+                captured_sni: list[str | None] = []
+                pinned_adapter_inits: list[tuple[str, tuple[str, ...]]] = []
+
+                orig_adapter_init = utils._PinnedHTTPAdapter.__init__
+
+                def spy_adapter_init(adapter_self, expected_host, resolved_ips, **kw):
+                    pinned_adapter_inits.append((expected_host, tuple(resolved_ips)))
+                    return orig_adapter_init(adapter_self, expected_host, resolved_ips, **kw)
+
+                def single_lookup_getaddrinfo(host, port, *_args, **_kwargs):
+                    dns_calls["count"] += 1
+                    if dns_calls["count"] > 1:
+                        raise AssertionError("socket.getaddrinfo must only be called once per upload")
+                    self.assertEqual(host, "uploads.example.com")
+                    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+                def redirect_pinned_connect(resolved_ips, port, timeout=None, **_kwargs):
+                    pinned_connects.append((tuple(resolved_ips), port))
+                    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    sock.settimeout(5)
+                    sock.connect(("127.0.0.1", server_port))
+                    return sock
+
+                def fake_wrap_socket(_ctx, sock, server_hostname=None, **_kwargs):
+                    captured_sni.append(server_hostname)
+                    return _FakeTLSSocket(sock)
+
+                # 1. Successful pinned upload ignoring HTTPS_PROXY with single DNS lookup & SNI preserved
+                with patch.dict(
+                    os.environ,
+                    {"HTTPS_PROXY": "http://127.0.0.1:1", "HTTP_PROXY": "http://127.0.0.1:1"},
+                    clear=False,
+                ), patch.object(
+                    utils._PinnedHTTPAdapter, "__init__", spy_adapter_init
+                ), patch.object(
+                    utils.socket, "getaddrinfo", side_effect=single_lookup_getaddrinfo
+                ), patch.object(
+                    utils, "_connect_pinned_ips", side_effect=redirect_pinned_connect
+                ), patch.object(
+                    ssl.SSLContext, "wrap_socket", fake_wrap_socket
+                ):
+                    media_id = client.upload_media(str(media_file))
+
+                self.assertEqual(media_id, "m-pinned")
+                self.assertEqual(dns_calls["count"], 1)
+                self.assertEqual(pinned_adapter_inits, [("uploads.example.com", ("93.184.216.34",))])
+                self.assertEqual(pinned_connects, [(("93.184.216.34",), 443)])
+                self.assertEqual(captured_sni, ["uploads.example.com"])
+                self.assertEqual(server_state["hosts"], ["uploads.example.com"])
+                self.assertEqual(server_state["bodies"], [b"video-bytes"])
+
+                # 2. Oversized upload response body is rejected with PostBridgeClientError
+                server_state["oversized"] = True
+                dns_calls["count"] = 0
+                with patch.dict(
+                    os.environ,
+                    {"HTTPS_PROXY": "http://127.0.0.1:1", "HTTP_PROXY": "http://127.0.0.1:1"},
+                    clear=False,
+                ), patch.object(
+                    utils.socket, "getaddrinfo", side_effect=single_lookup_getaddrinfo
+                ), patch.object(
+                    utils, "_connect_pinned_ips", side_effect=redirect_pinned_connect
+                ), patch.object(
+                    ssl.SSLContext, "wrap_socket", fake_wrap_socket
+                ):
+                    with self.assertRaises(PostBridgeClientError) as ctx_big:
+                        client.upload_media(str(media_file))
+                self.assertIn("Content-Length", str(ctx_big.exception))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
 
     def test_post_bridge_integration_handles_none_title_none_warnings_and_malformed_account(self) -> None:
         import post_bridge_integration as pbi
@@ -1014,7 +1303,6 @@ class ScriptsHardeningRound3Tests(unittest.TestCase):
         self.assertFalse(ok_flag)
         self.assertIn("exceeded maximum", detail)
         self.assertFalse(mock_get.call_args.kwargs["allow_redirects"])
-        self.assertTrue(mock_get.call_args.kwargs["stream"])
         self.assertTrue(huge_resp.closed)
 
         # text_provider == "gemini" requires non-empty Gemini API key
@@ -1030,6 +1318,116 @@ class ScriptsHardeningRound3Tests(unittest.TestCase):
             ), patch.object(preflight, "get_nanobanana2_api_key", return_value=""):
                 rc = preflight.main()
             self.assertEqual(rc, 1)
+
+    def test_preflight_fetch_bounded_response_real_requests_blocks_private_dns_and_ignores_proxies(self) -> None:
+        import utils
+
+        preflight = _load_script_module("preflight_real_dns_test", SCRIPTS_DIR / "preflight_local.py")
+
+        # 1. Real requests.get with allow_private=False fails closed when DNS resolves to 127.0.0.1
+        #    before any socket connection, even with HTTP_PROXY/HTTPS_PROXY set.
+        def loopback_getaddrinfo(_host, port, *_args, **_kwargs):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+
+        with patch.dict(
+            os.environ,
+            {"HTTP_PROXY": "http://127.0.0.1:1", "HTTPS_PROXY": "http://127.0.0.1:1"},
+            clear=False,
+        ), patch.object(utils.socket, "getaddrinfo", side_effect=loopback_getaddrinfo), patch.object(
+            utils,
+            "_connect_pinned_ips",
+            side_effect=AssertionError("must not open pinned connection for 127.0.0.1"),
+        ), patch.object(
+            requests.adapters.HTTPAdapter,
+            "send",
+            side_effect=AssertionError("must not send HTTP request for 127.0.0.1"),
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                preflight._fetch_bounded_response(
+                    "https://rebind-local.example/health",
+                    timeout=3,
+                    allow_private=False,
+                )
+            self.assertIn("127.0.0.1", str(ctx.exception))
+
+            ok_flag, detail = preflight.check_url(
+                "https://rebind-local.example/health",
+                timeout=3,
+                allow_private=False,
+            )
+            self.assertFalse(ok_flag)
+            self.assertIn("127.0.0.1", detail)
+
+        # 2. Real requests.get with public-pinned host ignores HTTP_PROXY/HTTPS_PROXY,
+        #    resolves DNS once, succeeds on 200, and rejects 3xx redirects.
+        received_hosts: list[str] = []
+
+        class _PreflightHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                received_hosts.append(self.headers.get("Host", ""))
+                if self.path == "/redir":
+                    self.send_response(302)
+                    self.send_header("Location", "http://127.0.0.1/secret")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                body = b"healthy"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, _format, *_args):
+                return
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _PreflightHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            calls = {"n": 0}
+
+            def single_dns(_host, req_port, *_args, **_kwargs):
+                calls["n"] += 1
+                if calls["n"] > 1:
+                    raise AssertionError("socket.getaddrinfo must not be called twice")
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", req_port))]
+
+            with patch.dict(
+                os.environ,
+                {"HTTP_PROXY": "http://127.0.0.1:1", "HTTPS_PROXY": "http://127.0.0.1:1"},
+                clear=False,
+            ), patch.object(utils.socket, "getaddrinfo", side_effect=single_dns), patch.object(
+                utils, "_validate_public_ip"
+            ):
+                status, body = preflight._fetch_bounded_response(
+                    f"http://public-health.example:{port}/ok",
+                    timeout=5,
+                    allow_private=False,
+                )
+            self.assertEqual(calls["n"], 1)
+            self.assertEqual((status, body), (200, b"healthy"))
+            self.assertEqual(received_hosts[-1], f"public-health.example:{port}")
+
+            calls["n"] = 0
+            with patch.dict(
+                os.environ,
+                {"HTTP_PROXY": "http://127.0.0.1:1", "HTTPS_PROXY": "http://127.0.0.1:1"},
+                clear=False,
+            ), patch.object(utils.socket, "getaddrinfo", side_effect=single_dns), patch.object(
+                utils, "_validate_public_ip"
+            ):
+                with self.assertRaises(ValueError) as redir_ctx:
+                    preflight._fetch_bounded_response(
+                        f"http://public-health.example:{port}/redir",
+                        timeout=5,
+                        allow_private=False,
+                    )
+            self.assertIn("redirect", str(redir_ctx.exception).lower())
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
 
     def test_archive_scripts_init_db_and_close_connections_safely(self) -> None:
         daily2 = _load_script_module(
