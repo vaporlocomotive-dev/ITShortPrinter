@@ -137,9 +137,10 @@ Write-Step "Using venv Python: $VenvPython"
 if ($LASTEXITCODE -ne 0) {
     throw "Failed to upgrade pip/setuptools/wheel (exit code $LASTEXITCODE)."
 }
-& $VenvPython -m pip install -r requirements.txt
+$requirementsFile = if (Test-Path "requirements.lock") { "requirements.lock" } else { "requirements.txt" }
+& $VenvPython -m pip install -r $requirementsFile
 if ($LASTEXITCODE -ne 0) {
-    throw "Failed to install requirements.txt (exit code $LASTEXITCODE)."
+    throw "Failed to install $requirementsFile (exit code $LASTEXITCODE)."
 }
 
 $magickPath = ""
@@ -149,14 +150,16 @@ if ($magickCommand) {
 }
 
 $firefoxProfile = ""
-$profileRoot = Join-Path $env:APPDATA "Mozilla\Firefox\Profiles"
-if (Test-Path $profileRoot) {
-    $defaultProfile = Get-ChildItem $profileRoot -Directory -Filter "*default-release*" | Select-Object -First 1
-    if (-not $defaultProfile) {
-        $defaultProfile = Get-ChildItem $profileRoot -Directory | Select-Object -First 1
-    }
-    if ($defaultProfile) {
-        $firefoxProfile = $defaultProfile.FullName
+if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
+    $profileRoot = Join-Path $env:APPDATA "Mozilla\Firefox\Profiles"
+    if (Test-Path $profileRoot) {
+        $defaultProfile = Get-ChildItem $profileRoot -Directory -Filter "*default-release*" | Select-Object -First 1
+        if (-not $defaultProfile) {
+            $defaultProfile = Get-ChildItem $profileRoot -Directory | Select-Object -First 1
+        }
+        if ($defaultProfile) {
+            $firefoxProfile = $defaultProfile.FullName
+        }
     }
 }
 
@@ -188,12 +191,13 @@ Write-Step "Running local preflight..."
 & $VenvPython "scripts/preflight_local.py"
 $preflightExit = $LASTEXITCODE
 
+# Default invocation uses .\venv\Scripts\python.exe
 Write-Host ""
 if ($preflightExit -eq 0) {
-    Write-Step "Done. Start app with: .\venv\Scripts\python.exe src\main.py"
+    Write-Step "Done. Start app with: .\$VenvDir\Scripts\python.exe src\main.py"
 }
 else {
-    Write-Step "Dependencies are installed, but preflight found provider/config items. Configure .env/config.json, then rerun: .\venv\Scripts\python.exe scripts\preflight_local.py"
+    Write-Step "Dependencies are installed, but preflight found provider/config items. Configure .env/config.json, then rerun: .\$VenvDir\Scripts\python.exe scripts\preflight_local.py"
 }
 
 exit 0

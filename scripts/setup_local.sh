@@ -117,7 +117,11 @@ fi
 
 "$PYTHON_BIN" -m ensurepip --upgrade >/dev/null 2>&1 || true
 "$PYTHON_BIN" -m pip install --upgrade pip setuptools wheel
-"$PYTHON_BIN" -m pip install -r requirements.txt
+if [[ -f "requirements.lock" ]]; then
+  "$PYTHON_BIN" -m pip install -r requirements.lock
+else
+  "$PYTHON_BIN" -m pip install -r requirements.txt
+fi
 
 MAGICK_PATH="$(command -v magick || true)"
 if [[ -z "$MAGICK_PATH" ]]; then
@@ -125,10 +129,33 @@ if [[ -z "$MAGICK_PATH" ]]; then
 fi
 
 FIREFOX_PROFILE=""
+FIREFOX_PROFILE_ROOT=""
 if [[ -d "$HOME/Library/Application Support/Firefox/Profiles" ]]; then
-  FIREFOX_PROFILE="$(find "$HOME/Library/Application Support/Firefox/Profiles" -maxdepth 1 -type d -name "*default-release*" | head -n 1 || true)"
+  FIREFOX_PROFILE_ROOT="$HOME/Library/Application Support/Firefox/Profiles"
+elif [[ -d "$HOME/.mozilla/firefox" ]]; then
+  FIREFOX_PROFILE_ROOT="$HOME/.mozilla/firefox"
+fi
+if [[ -n "$FIREFOX_PROFILE_ROOT" ]]; then
+  FIREFOX_PROFILE="$(find "$FIREFOX_PROFILE_ROOT" -maxdepth 1 -type d -name "*default-release*" | head -n 1 || true)"
   if [[ -z "$FIREFOX_PROFILE" ]]; then
-    FIREFOX_PROFILE="$(find "$HOME/Library/Application Support/Firefox/Profiles" -maxdepth 1 -type d | tail -n +2 | head -n 1 || true)"
+    while IFS= read -r candidate; do
+      case "$(basename "$candidate")" in
+        "Crash Reports"|"Pending Pings") continue ;;
+      esac
+      if [[ -f "$candidate/prefs.js" || -f "$candidate/times.json" ]]; then
+        FIREFOX_PROFILE="$candidate"
+        break
+      fi
+    done < <(find "$FIREFOX_PROFILE_ROOT" -mindepth 1 -maxdepth 1 -type d | sort || true)
+  fi
+  if [[ -z "$FIREFOX_PROFILE" ]]; then
+    while IFS= read -r candidate; do
+      case "$(basename "$candidate")" in
+        "Crash Reports"|"Pending Pings") continue ;;
+      esac
+      FIREFOX_PROFILE="$candidate"
+      break
+    done < <(find "$FIREFOX_PROFILE_ROOT" -mindepth 1 -maxdepth 1 -type d | sort || true)
   fi
 fi
 

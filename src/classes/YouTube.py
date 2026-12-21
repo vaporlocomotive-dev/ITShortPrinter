@@ -976,6 +976,10 @@ class YouTube:
             "/mnt/c/Windows/Fonts/malgunbd.ttf",
             "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
             "/usr/share/fonts/opentype/unifont/unifont.otf",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf",
+            "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
             os.path.join(get_fonts_dir(), get_font()),
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         ]

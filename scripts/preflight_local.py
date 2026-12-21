@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import json
 import os
+import shutil
 import subprocess
 import sys
 from typing import Tuple
@@ -27,6 +28,7 @@ from config import (  # noqa: E402
     get_ollama_model,
     get_stt_provider,
     get_text_provider,
+    get_tts_provider,
     load_env_file,
 )
 import utils  # noqa: E402
@@ -152,23 +154,34 @@ def main() -> int:
     if text_provider == "hermes":
         try:
             command = ["hermes", "chat", "-q", "Reply with OK only.", "--quiet", "--model", hermes_model]
-            if hermes_provider:
-                command.extend(["--provider", hermes_provider])
-
-            completed = subprocess.run(
-                command,
-                input=None,
-                capture_output=True,
-                encoding="utf-8",
-                timeout=90,
-                check=False,
-            )
-            if completed.returncode == 0 and completed.stdout.strip():
-                ok(f"Hermes text provider selected; Hermes CLI responded with model {hermes_model}")
-            else:
-                detail = completed.stderr.strip() or completed.stdout.strip() or f"exit code {completed.returncode}"
-                fail(f"Hermes text provider selected but Hermes CLI failed: {detail}")
+            raw_cmd = os.environ.get("HERMES_CLI", "hermes").strip() or "hermes"
+            hermes_cmd = shutil.which(raw_cmd) or raw_cmd
+            if os.name == "nt" and os.path.splitext(hermes_cmd)[1].lower() in {".cmd", ".bat"}:
+                fail(
+                    "Refusing Windows batch shim (.cmd/.bat) for Hermes CLI to prevent cmd.exe "
+                    "argument injection; set HERMES_CLI to a native executable (.exe)."
+                )
                 failures += 1
+            else:
+                command[0] = hermes_cmd
+                if hermes_provider:
+                    command.extend(["--provider", hermes_provider])
+
+                completed = subprocess.run(
+                    command,
+                    input=None,
+                    capture_output=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=90,
+                    check=False,
+                )
+                if completed.returncode == 0 and completed.stdout.strip():
+                    ok(f"Hermes text provider selected; Hermes CLI responded with model {hermes_model}")
+                else:
+                    detail = completed.stderr.strip() or completed.stdout.strip() or f"exit code {completed.returncode}"
+                    fail(f"Hermes text provider selected but Hermes CLI failed: {detail}")
+                    failures += 1
         except Exception as exc:
             fail(f"Hermes text provider selected but Hermes CLI could not run: {exc}")
             failures += 1
@@ -188,16 +201,20 @@ def main() -> int:
                 allow_private=True,
                 max_bytes=MAX_PREFLIGHT_RESPONSE_BYTES,
             )
-            ok(f"Ollama reachable at {base} (HTTP {status_code})")
-            try:
-                tags = json.loads(body.decode("utf-8", errors="replace"))
-                models = [m.get("name") for m in tags.get("models", []) if isinstance(m, dict) and m.get("name")]
-                if models:
-                    ok(f"Ollama models available: {', '.join(models[:10])}")
-                else:
-                    warn("No models found on Ollama. Pull a model first (e.g. 'ollama pull llama3.2:3b').")
-            except Exception as exc:
-                warn(f"Could not validate Ollama model list: {exc}")
+            if not (200 <= status_code < 300):
+                fail(f"Ollama returned unexpected HTTP {status_code} at {tags_url}")
+                failures += 1
+            else:
+                ok(f"Ollama reachable at {base} (HTTP {status_code})")
+                try:
+                    tags = json.loads(body.decode("utf-8", errors="replace"))
+                    models = [m.get("name") for m in tags.get("models", []) if isinstance(m, dict) and m.get("name")]
+                    if models:
+                        ok(f"Ollama models available: {', '.join(models[:10])}")
+                    else:
+                        warn("No models found on Ollama. Pull a model first (e.g. 'ollama pull llama3.2:3b').")
+                except Exception as exc:
+                    warn(f"Could not validate Ollama model list: {exc}")
         except Exception as exc:
             fail(f"Ollama is not reachable at {base}: {exc}")
             failures += 1
@@ -231,6 +248,35 @@ def main() -> int:
         except Exception as exc:
             fail(f"faster-whisper is not importable: {exc}")
             failures += 1
+
+    # Lightweight warning-only runtime media checks
+    songs_dir = os.path.join(ROOT_DIR, "Songs")
+    song_files = utils._list_song_files(songs_dir)
+    if song_files:
+        ok(f"Songs directory has {len(song_files)} audio file(s)")
+    else:
+        warn("Songs/ has no audio files (.mp3, .wav, .m4a, .aac, .ogg, .flac); video combining requires background music.")
+
+    ffmpeg_exe = None
+    try:
+        import imageio_ffmpeg
+
+        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        ffmpeg_exe = shutil.which("ffmpeg")
+    if ffmpeg_exe:
+        ok(f"ffmpeg executable available: {ffmpeg_exe}")
+    else:
+        warn("ffmpeg executable not found via imageio-ffmpeg or PATH.")
+
+    tts_provider = str(get_tts_provider() or "edge").strip().lower() or "edge"
+    if tts_provider == "edge":
+        try:
+            import edge_tts  # noqa: F401
+
+            ok("edge-tts is installed")
+        except Exception as exc:
+            warn(f"tts_provider='edge' but edge-tts is not importable: {exc}")
 
     if failures:
         print("")

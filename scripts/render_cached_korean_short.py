@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import dataclasses
 import os
 import sys
 
@@ -45,9 +46,33 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _build_news_article(raw_article: dict) -> NewsArticle:
+    allowed_fields = {field.name for field in dataclasses.fields(NewsArticle)}
+    filtered = {
+        key: value
+        for key, value in raw_article.items()
+        if key in allowed_fields
+    }
+    defaults = {
+        "source": "",
+        "url": "",
+        "title": "",
+        "published_at": "",
+        "summary": "",
+        "content": "",
+        "score": 0,
+    }
+    for key, default_value in defaults.items():
+        if key not in filtered:
+            filtered[key] = default_value
+    return NewsArticle(**filtered)
+
+
 def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
     args = parse_args(argv)
     cached_articles = get_latest_news_candidates()
@@ -58,7 +83,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Invalid --article-index. Available range: 1-{len(cached_articles)}")
         return 1
 
-    article = NewsArticle(**cached_articles[args.article_index - 1])
+    article = _build_news_article(cached_articles[args.article_index - 1])
     published_date = format_korean_date(article.published_at)
     print(f"Selected article: {article.title}")
     print(article.url)

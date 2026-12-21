@@ -550,9 +550,30 @@ def equalize_subtitles(srt_path: str, max_chars: int = 24) -> None:
     Returns:
         None
     """
+    import time
+    from uuid import uuid4
     import srt_equalizer
 
-    srt_equalizer.equalize_srt_file(srt_path, srt_path, max_chars)
+    parent_dir = os.path.dirname(os.path.abspath(srt_path)) or "."
+    base_name = os.path.basename(srt_path)
+    tmp_path = os.path.join(parent_dir, f".{base_name}.{os.getpid()}.{uuid4().hex[:8]}.tmp")
+    try:
+        srt_equalizer.equalize_srt_file(srt_path, tmp_path, max_chars)
+        for attempt in range(5):
+            try:
+                os.replace(tmp_path, srt_path)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
     
 def get_font() -> str:
     """

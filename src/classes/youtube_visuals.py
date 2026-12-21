@@ -404,8 +404,42 @@ def _hermes_allowed_image_roots() -> list[Path]:
     return roots
 
 
+def _expand_windows_short_path(raw: str) -> str:
+    """Expand Windows 8.3 short path components without following symlinks/junctions."""
+    if os.name != "nt" or "~" not in raw:
+        return raw
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        buf_len = kernel32.GetLongPathNameW(raw, None, 0)
+        if buf_len <= 0:
+            return raw
+        buf = ctypes.create_unicode_buffer(buf_len)
+        copied = kernel32.GetLongPathNameW(raw, buf, buf_len)
+        if copied <= 0 or copied >= buf_len:
+            return raw
+        return buf.value
+    except Exception:
+        return raw
+
+
 def _normalize_lexical_path(path: Path) -> str:
-    return os.path.normcase(os.path.normpath(os.path.abspath(str(path))))
+    abs_path = os.path.normpath(os.path.abspath(str(path)))
+    if os.name == "nt" and "~" in abs_path and not _is_link_or_junction(Path(abs_path)):
+        abs_path = _expand_windows_short_path(abs_path)
+    return os.path.normcase(os.path.normpath(abs_path))
+
+
+def _same_non_link_root(
+    current: Path,
+    current_resolved: Path,
+    target_roots: list[Path] | set[Path],
+    lexical_roots: set[str],
+) -> bool:
+    if current_resolved not in target_roots or _is_link_or_junction(current):
+        return False
+    return _normalize_lexical_path(current) in lexical_roots
 
 
 def _validate_hermes_cli_image_path(path: Path, allowed_roots: list[Path]) -> Path | None:
@@ -435,16 +469,15 @@ def _validate_hermes_cli_image_path(path: Path, allowed_roots: list[Path]) -> Pa
     }
 
     for current in (path, *path.parents):
-        current_lexical = _normalize_lexical_path(current)
+        if _is_link_or_junction(current):
+            warning(f'Refusing Hermes CLI image path traversing symlink/junction "{current}": "{path}"')
+            return None
         try:
             current_resolved = current.resolve(strict=False)
         except OSError:
             return None
-        if current_resolved in matching_roots and current_lexical in lexical_allowed_roots:
+        if _same_non_link_root(current, current_resolved, matching_roots, lexical_allowed_roots):
             break
-        if _is_link_or_junction(current):
-            warning(f'Refusing Hermes CLI image path traversing symlink/junction "{current}": "{path}"')
-            return None
 
     deepest_root = max(matching_roots, key=lambda root: len(root.parts))
     walk_path = deepest_root
@@ -499,15 +532,15 @@ def consume_hermes_queued_image(images: list[str]) -> str | None:
     if queue_root != mp_resolved and queue_root.is_relative_to(mp_resolved):
         mp_allowed_lexical = {mp_lexical, _normalize_lexical_path(mp_resolved)}
         for current in (queue_dir, *queue_dir.parents):
+            if _is_link_or_junction(current):
+                warning(f'Refusing unsafe Hermes queue directory traversing symlink/junction "{current}": "{queue_dir}"')
+                return None
             try:
                 current_resolved = current.resolve(strict=False)
             except OSError:
                 return None
-            if current_resolved == mp_resolved and _normalize_lexical_path(current) in mp_allowed_lexical:
+            if _same_non_link_root(current, current_resolved, {mp_resolved}, mp_allowed_lexical):
                 break
-            if _is_link_or_junction(current):
-                warning(f'Refusing unsafe Hermes queue directory traversing symlink/junction "{current}": "{queue_dir}"')
-                return None
         walk = mp_resolved
         for part in queue_root.relative_to(mp_resolved).parts:
             walk = walk / part
@@ -578,7 +611,14 @@ def generate_hermes_cli_image(prompt: str, images: list[str]) -> str | None:
     if os.environ.get("HERMES_ENABLE_CLI_IMAGE_GENERATION") != "1":
         return None
 
-    hermes_cmd = os.environ.get("HERMES_CLI", "hermes")
+    raw_cmd = os.environ.get("HERMES_CLI", "hermes").strip() or "hermes"
+    hermes_cmd = shutil.which(raw_cmd) or raw_cmd
+    if os.name == "nt" and Path(hermes_cmd).suffix.lower() in {".cmd", ".bat"}:
+        warning(
+            "Refusing Windows batch shim (.cmd/.bat) for Hermes CLI to prevent cmd.exe "
+            "argument injection; set HERMES_CLI to a native executable (.exe)."
+        )
+        return None
     provider = os.environ.get("HERMES_IMAGE_PROVIDER", "openai-codex")
     model = os.environ.get("HERMES_IMAGE_MODEL", "gpt-5.6-sol")
     timeout = _parse_hermes_image_timeout()

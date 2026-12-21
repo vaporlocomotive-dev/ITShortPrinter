@@ -35,6 +35,13 @@ class _FfmpegCalledProcessError(subprocess.CalledProcessError):
         return f"{base} stderr: {tail}" if tail else base
 
 
+def _remove_file_quietly(path: str) -> None:
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def _convert_audio_to_wav(source_path: str, output_file: str) -> None:
     """Convert provider audio output to a PCM WAV file using imageio-ffmpeg's bundled ffmpeg."""
     try:
@@ -64,10 +71,20 @@ def _convert_audio_to_wav(source_path: str, output_file: str) -> None:
             check=True,
             capture_output=True,
             text=True,
+            encoding="utf-8",
             errors="replace",
             timeout=120,
         )
+    except FileNotFoundError as exc:
+        _remove_file_quietly(abs_output)
+        raise RuntimeError(
+            "ffmpeg executable was not found. Install 'imageio-ffmpeg' or add ffmpeg to PATH."
+        ) from exc
+    except subprocess.TimeoutExpired:
+        _remove_file_quietly(abs_output)
+        raise
     except subprocess.CalledProcessError as exc:
+        _remove_file_quietly(abs_output)
         stderr_tail = (exc.stderr or "").strip()[-500:]
         raise _FfmpegCalledProcessError(
             exc.returncode,

@@ -5,6 +5,7 @@ import json
 import math
 import re
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Iterable
 
@@ -72,7 +73,7 @@ BRANDS = {
     "Garmin": ["garmin", "가민"],
     "Fitbit": ["fitbit", "핏빗"],
     "Huawei": ["huawei", "watch gt", "화웨이"],
-    "OpenAI": ["openai", "chatgpt", "gpt-", "gpt ", "sora"],
+    "OpenAI": ["openai", "chatgpt", "gpt", "sora"],
     "Anthropic": ["anthropic", "claude", "클로드"],
     "Google": ["google", "gemini", "제미나이"],
 }
@@ -80,7 +81,7 @@ BRANDS = {
 TECHNOLOGIES = {
     "battery": ["battery", "배터리", "charging", "충전", "silicon-carbon", "solid-state", "mAh", "Wh/kg"],
     "display": ["display", "oled", "ltpo", "microled", "mini led", "foldable", "폴더블", "디스플레이", "올레드", "nits", "pwm"],
-    "wifi": ["wi-fi", "wifi", "wi-fi 7", "wi-fi 8", "6ghz", "802.11", "mlo", "afc"],
+    "wifi": ["wi-fi", "wifi", "wi-fi 7", "wi-fi 8", "6ghz", "802.11", "802.11ax", "802.11be", "802.11ac", "802.11n", "mlo", "afc"],
     "bluetooth": ["bluetooth", "le audio", "auracast", "lc3", "bluetooth 6"],
     "chipset": ["chip", "chipset", "soc", "processor", "npu", "snapdragon", "exynos", "dimensity", "apple silicon", "semiconductor", "반도체", "hbm", "파운드리", "후공정", "tc본더", "본더", "공급망"],
     "cpu": ["cpu", "processor", "core ultra", "ryzen", "xeon", "epyc", "threadripper", "인텔", "라이젠", "프로세서"],
@@ -117,7 +118,7 @@ PERFORMANCE_TOPIC_TERMS = [
     "스마트폰", "폰", "아이폰", "갤럭시", "폴더블", "폴드", "플립",
 ]
 AI_SERVICE_SOLUTION_TERMS = [
-    "openai", "chatgpt", "gpt-", "gpt ", "anthropic", "claude", "클로드", "google gemini", "gemini", "제미나이",
+    "openai", "chatgpt", "gpt", "anthropic", "claude", "클로드", "google gemini", "gemini", "제미나이",
     "ai 서비스", "ai 솔루션",
 ]
 AI_MODEL_RELEASE_TERMS = [
@@ -264,7 +265,46 @@ def _text(article: dict) -> str:
 
 
 def _contains_any(text: str, terms: Iterable[str]) -> bool:
-    return any(term.lower() in text for term in terms)
+    for term in terms:
+        term_lower = str(term).lower()
+        if not term_lower:
+            return True
+        pattern = _term_pattern(term_lower)
+        if pattern is None:
+            if term_lower in text:
+                return True
+        elif pattern.search(text):
+            return True
+    return False
+
+
+def _is_ascii_alnum(value: str) -> bool:
+    return ("a" <= value <= "z") or ("0" <= value <= "9")
+
+
+_EXACT_ASCII_TERMS = frozenset(
+    {"top", "cli", "vs", "ai", "may", "ios", "macos", "ipados", "watchos"}
+)
+
+
+@lru_cache(maxsize=2048)
+def _term_pattern(term_lower: str) -> re.Pattern[str] | None:
+    if not term_lower:
+        return None
+    left = r"(?<![a-z0-9])" if _is_ascii_alnum(term_lower[0]) else ""
+    right = ""
+    if _is_ascii_alnum(term_lower[-1]):
+        if "a" <= term_lower[-1] <= "z":
+            stripped = term_lower.strip()
+            if stripped in _EXACT_ASCII_TERMS or (len(stripped) < 3 and stripped != "pc"):
+                right = r"(?![a-z])"
+            else:
+                right = r"(?:e?s)?(?![a-z])"
+        else:
+            right = r"(?![a-z0-9])"
+    if not left and not right:
+        return None
+    return re.compile(f"{left}{re.escape(term_lower)}{right}")
 
 
 _CALENDAR_MAY_RE = re.compile(
@@ -350,10 +390,12 @@ def _contains_brand_alias(text: str, term: str) -> bool:
     # need boundaries so generic words like "programming" do not match "ROG".
     if any("가" <= ch <= "힣" for ch in term):
         return term in text
-    return re.search(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])", text) is not None
+    right = r"(?![a-z])" if term == "gpt" else r"(?![a-z0-9])"
+    return re.search(rf"(?<![a-z0-9]){re.escape(term)}{right}", text) is not None
 
 
 def extract_brands(text: str) -> list[str]:
+    text = str(text or "").lower()
     return [brand for brand, terms in BRANDS.items() if any(_contains_brand_alias(text, term) for term in terms)]
 
 
@@ -665,6 +707,11 @@ def classify_audience_fit(text: str, technologies: list[str] | None = None) -> s
             return "consumer"
         return "prosumer"
     if technologies:
+        enterprise_hardware_terms = [
+            term for term in ENTERPRISE_PRODUCT_TERMS if term != "office"
+        ] + ["for office", "office use"]
+        if _contains_any(text, enterprise_hardware_terms):
+            return "business_user"
         return "consumer"
     if _contains_any(text, RESEARCH_TERMS):
         return "researcher"

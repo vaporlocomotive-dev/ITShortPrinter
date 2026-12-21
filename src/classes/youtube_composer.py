@@ -78,7 +78,7 @@ def _resize_to_shorts_frame(
         )
     else:
         if verbose:
-            _log_info(info_callback, f" => Resizing Image: {image_path} to 1920x1080")
+            _log_info(info_callback, f" => Resizing Image: {image_path} to 1080x1920")
         image_clip = crop(
             image_clip,
             width=round(SHORTS_ASPECT_RATIO * image_clip.h),
@@ -526,7 +526,7 @@ def compose_short_video(
             bitrate=video_bitrate,
             preset="medium",
             threads=threads,
-            ffmpeg_params=list(ffmpeg_params or DEFAULT_FFMPEG_PARAMS),
+            ffmpeg_params=list(DEFAULT_FFMPEG_PARAMS if ffmpeg_params is None else ffmpeg_params),
             temp_audiofile=temp_audiofile,
             remove_temp=True,
         )

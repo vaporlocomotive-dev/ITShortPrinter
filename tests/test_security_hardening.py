@@ -133,7 +133,7 @@ class NewsPipelineSecurityTests(unittest.TestCase):
         for call in pipeline.session.get.call_args_list:
             self.assertNotIn("verify", call.kwargs)
         self.assertEqual(mock_warning.call_count, len(expected_urls))
-        mock_save.assert_called_once_with([])
+        mock_save.assert_not_called()
 
 
 class RssFetcherSecurityTests(unittest.TestCase):

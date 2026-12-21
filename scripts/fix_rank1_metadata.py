@@ -28,7 +28,6 @@ from youtube_studio import (
 ROOT = project_root()
 PROFILE = youtube_firefox_profile()
 MANIFEST = ROOT / ".mp" / "batch_top5" / "manifest.json"
-OUT = ROOT / ".mp" / "batch_top5" / "fix_rank1_metadata_result.json"
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,32}$")
 
 
@@ -110,6 +109,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     video_id = resolve_video_id(args.video_id)
     title, desc = load_safe_metadata(args.manifest, item_index=args.index)
+    output_dir = args.manifest.parent
+    output_dir.mkdir(parents=True, exist_ok=True)
+    out_path = output_dir / "fix_rank1_metadata_result.json"
+    screenshot_path = output_dir / "rank1_metadata_fixed.png"
 
     print("FIX_VIDEO_ID=", video_id, flush=True)
     print("FIX_TITLE=", title, flush=True)
@@ -133,11 +136,12 @@ def main(argv: list[str] | None = None) -> int:
         time.sleep(8)
         textboxes = d.find_elements(By.ID, "textbox")
         set_textbox(textboxes[0], title)
-        set_textbox(textboxes[-1], desc)
+        if desc:
+            set_textbox(textboxes[-1], desc)
         if not click_save(d):
             raise RuntimeError("Could not save metadata")
         time.sleep(8)
-        d.save_screenshot(str(ROOT / ".mp" / "batch_top5" / "rank1_metadata_fixed.png"))
+        d.save_screenshot(str(screenshot_path))
         result = {
             "video_id": video_id,
             "url": f"https://youtube.com/shorts/{video_id}",
@@ -145,13 +149,13 @@ def main(argv: list[str] | None = None) -> int:
             "description": desc,
             "saved": True,
         }
-        atomic_write_json(OUT, result)
+        atomic_write_json(out_path, result)
     finally:
         try:
             d.quit()
         except Exception:
             pass
-    print("FIX_METADATA_DONE=", OUT, flush=True)
+    print("FIX_METADATA_DONE=", out_path, flush=True)
     return 0
 
 

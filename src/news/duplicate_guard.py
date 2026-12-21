@@ -121,7 +121,7 @@ _MODEL_PATTERN = re.compile(
     r"(?<![a-z0-9])(?:hbm\s*\d+[a-z0-9]*|rtx\s*\d+[a-z0-9]*|gtx\s*\d+[a-z0-9]*|"
     r"iphone\s*\d+[a-z0-9]*|(?:galaxy\s*)?(?:z\s*)?(?:fold|flip)\s*\d+[a-z0-9]*|"
     r"galaxy\s*[sz]\s*\d+[a-z0-9]*|[sz]\s*\d{2}[a-z0-9]*|"
-    r"ryzen(?:\s*\d+)?\s*\d{4,5}[a-z0-9]*|\d{4,5}x3d|core\s*ultra\s*\d+[a-z0-9]*|"
+    r"ryzen(?:\s*\d+)?\s*\d{4,5}[a-z0-9]*|\d{4,5}x3d|core\s*ultra\s*\d+(?:[a-z0-9]+|\s+(?!(?:19|20)\d{2}(?![a-z0-9]))\d{3,4}[a-z0-9]*)?|"
     r"m\s*\d+[a-z0-9]*)(?![a-z0-9])",
     re.IGNORECASE,
 )

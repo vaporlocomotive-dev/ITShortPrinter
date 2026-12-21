@@ -1,5 +1,7 @@
 from collections.abc import Mapping
+import os
 import re
+import shutil
 import subprocess
 
 try:
@@ -105,7 +107,14 @@ def _clean_hermes_cli_stdout(stdout: str) -> str:
 
 def _run_hermes_chat(prompt: str, model_name: str | None = None) -> str:
     """Generate text via Hermes CLI single-query mode."""
-    command = ["hermes", "chat", "-q", prompt, "--quiet"]
+    raw_cmd = os.environ.get("HERMES_CLI", "hermes").strip() or "hermes"
+    hermes_cmd = shutil.which(raw_cmd) or raw_cmd
+    if os.name == "nt" and os.path.splitext(hermes_cmd)[1].lower() in {".cmd", ".bat"}:
+        raise RuntimeError(
+            "Refusing Windows batch shim (.cmd/.bat) for Hermes CLI to prevent cmd.exe "
+            "argument injection; set HERMES_CLI to a native executable (.exe)."
+        )
+    command = [hermes_cmd, "chat", "-q", prompt, "--quiet"]
     model = _normalize_hermes_model(model_name)
     if model:
         command.extend(["--model", model])

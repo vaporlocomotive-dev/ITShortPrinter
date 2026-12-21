@@ -13,6 +13,7 @@ selenium
 ollama
 edge-tts
 moviepy<2
+imageio-ffmpeg
 numpy
 Pillow>=13.0.0
 yagmail

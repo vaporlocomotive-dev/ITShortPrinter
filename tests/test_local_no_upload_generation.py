@@ -242,7 +242,7 @@ class LocalNoUploadGenerationTests(unittest.TestCase):
             Image.new("RGB", (1080, 1920), color=(30, 40, 50)).save(generated)
 
             def fake_run(args, **kwargs):
-                self.assertEqual(args[0], "hermes")
+                self.assertEqual(Path(args[0]).stem.lower(), "hermes")
                 self.assertIn("image_gen", args)
                 self.assertIn("openai-codex", args)
                 self.assertIn("gpt-5.6-sol", args)

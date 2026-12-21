@@ -53,7 +53,7 @@ def remove_forbidden_choice_questions(script: str, article: dict | None) -> str:
     )
     sentences = [
         part.strip()
-        for part in re.split(r"(?<=[.!?。！？])\s+|(?<=[!?。！？])(?=\S)", text.strip())
+        for part in re.split(r"(?:\r?\n+|(?<=[.!?。！？])\s+|(?<=[!?。！？])(?=\S))", text.strip())
         if part.strip()
     ]
     kept = [sentence for sentence in sentences if not forced_choice.search(sentence)]

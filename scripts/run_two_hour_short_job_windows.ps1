@@ -24,6 +24,14 @@ Write-Host "Repo: $RepoRoot"
 Write-Host "Visibility: $env:SHORTS_JOB_VISIBILITY"
 Write-Host "Log: $LogPath"
 
+$env:PYTHONUTF8 = "1"
+$env:PYTHONIOENCODING = "utf-8"
+try {
+    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+}
+catch {
+}
+
 $previousErrorActionPreference = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
 try {

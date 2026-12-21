@@ -268,7 +268,8 @@ class NewsPipeline:
             reverse=True,
         )
         selected_articles = ranked_articles[: self.config["max_selected_articles"]]
-        save_latest_news_candidates([asdict(article) for article in selected_articles])
+        if selected_articles:
+            save_latest_news_candidates([asdict(article) for article in selected_articles])
         return selected_articles
 
     def _get(

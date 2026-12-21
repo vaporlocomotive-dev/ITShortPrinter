@@ -33,7 +33,8 @@ class HermesTextProviderTests(unittest.TestCase):
 
         self.assertEqual(result, "응답")
         args = run.call_args.args[0]
-        self.assertEqual(args[:3], ["hermes", "chat", "-q"])
+        self.assertEqual(Path(args[0]).stem.lower(), "hermes")
+        self.assertEqual(args[1:3], ["chat", "-q"])
         self.assertIn("--quiet", args)
         self.assertIn("--model", args)
         self.assertIn("gpt-5.6-sol", args)
