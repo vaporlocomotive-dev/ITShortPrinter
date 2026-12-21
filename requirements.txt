@@ -1,9 +1,9 @@
 wheel
 termcolor
 schedule
-requests>=2.33.0
-urllib3>=2.8.0
-certifi>=2026.10.18
+requests>=2.34.2
+urllib3>=2.8.1
+certifi>=2026.11.20
 kittentts @ https://github.com/KittenML/KittenTTS/releases/download/0.8.1/kittentts-0.8.1-py3-none-any.whl
 soundfile
 prettytable
