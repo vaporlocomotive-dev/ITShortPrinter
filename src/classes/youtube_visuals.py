@@ -426,7 +426,7 @@ def _expand_windows_short_path(raw: str) -> str:
 
 def _normalize_lexical_path(path: Path) -> str:
     abs_path = os.path.normpath(os.path.abspath(str(path)))
-    if os.name == "nt" and "~" in abs_path and not _is_link_or_junction(Path(abs_path)):
+    if "~" in abs_path and not _is_link_or_junction(Path(abs_path)):
         abs_path = _expand_windows_short_path(abs_path)
     return os.path.normcase(os.path.normpath(abs_path))
 
@@ -613,7 +613,7 @@ def generate_hermes_cli_image(prompt: str, images: list[str]) -> str | None:
 
     raw_cmd = os.environ.get("HERMES_CLI", "hermes").strip() or "hermes"
     hermes_cmd = shutil.which(raw_cmd) or raw_cmd
-    if os.name == "nt" and Path(hermes_cmd).suffix.lower() in {".cmd", ".bat"}:
+    if os.name == "nt" and os.path.splitext(hermes_cmd)[1].lower() in {".cmd", ".bat"}:
         warning(
             "Refusing Windows batch shim (.cmd/.bat) for Hermes CLI to prevent cmd.exe "
             "argument injection; set HERMES_CLI to a native executable (.exe)."

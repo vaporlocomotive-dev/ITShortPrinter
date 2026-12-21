@@ -136,8 +136,6 @@ class Round5RuntimeAndMediaTests(unittest.TestCase):
             with patch.object(youtube_visuals, "ROOT_DIR", str(long_root)), patch(
                 "classes.youtube_visuals.tempfile.gettempdir",
                 return_value=str(base / "isolated_tmp"),
-            ), patch.object(
-                youtube_visuals.os, "name", "nt"
             ), patch(
                 "classes.youtube_visuals._is_unsafe_hermes_raw_path",
                 return_value=False,
@@ -173,8 +171,6 @@ class Round5RuntimeAndMediaTests(unittest.TestCase):
             with patch.object(youtube_visuals, "ROOT_DIR", str(long_root)), patch(
                 "classes.youtube_visuals.tempfile.gettempdir",
                 return_value=str(base / "isolated_tmp"),
-            ), patch.object(
-                youtube_visuals.os, "name", "nt"
             ), patch(
                 "classes.youtube_visuals._is_unsafe_hermes_raw_path",
                 return_value=False,
@@ -429,6 +425,8 @@ class Round5RuntimeAndMediaTests(unittest.TestCase):
             ), patch.object(
                 preflight_local, "get_hermes_provider", return_value=""
             ), patch.dict(
+                sys.modules, {"imageio_ffmpeg": None}
+            ), patch.dict(
                 os.environ, {"HERMES_CLI": "hermes"}, clear=False
             ), patch(
                 "preflight_local.shutil.which", return_value=exe_path
@@ -439,8 +437,8 @@ class Round5RuntimeAndMediaTests(unittest.TestCase):
                 rc2 = preflight_local.main()
 
             self.assertEqual(rc2, 0)
-            self.assertEqual(run_mock.call_args.args[0][0], exe_path)
-            self.assertEqual(run_mock.call_args.kwargs.get("errors"), "replace")
+            self.assertEqual(run_mock.call_args_list[0].args[0][0], exe_path)
+            self.assertEqual(run_mock.call_args_list[0].kwargs.get("errors"), "replace")
 
             # Hermes mode on Windows: refuses .cmd/.bat batch shims without executing subprocess
             shim = r"C:\tools\hermes.CMD"
@@ -461,6 +459,8 @@ class Round5RuntimeAndMediaTests(unittest.TestCase):
                 preflight_local, "get_hermes_model", return_value="gpt-5.6-sol"
             ), patch.object(
                 preflight_local, "get_hermes_provider", return_value=""
+            ), patch.dict(
+                sys.modules, {"imageio_ffmpeg": None}
             ), patch.object(
                 preflight_local.os, "name", "nt"
             ), patch.dict(
