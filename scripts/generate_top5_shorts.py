@@ -111,7 +111,10 @@ def select_candidates(
     return candidates
 
 
-def main() -> int:
+_current_generation: tuple[dict, int | None] | None = None
+
+
+def _main_impl() -> int:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     print('BATCH_TOP5_START', flush=True)
     print('image_provider=', get_image_provider(), flush=True)
@@ -155,8 +158,10 @@ def main() -> int:
         )
 
     manifest = []
+    global _current_generation
     for idx, article in enumerate(selected, 1):
         print(f'GENERATE_{idx}_START', flush=True)
+        _current_generation = (article, idx)
         mark_shorts_status(article, 'selected', rank=idx)
         yt = YouTube.for_local_generation(niche='Korean IT News', language='Korean')
         path = yt.generate_video_from_news(TTS(), article)
@@ -244,6 +249,7 @@ def main() -> int:
             'review_used_temp_copy': review['used_temp_copy'],
         }
         mark_shorts_status(article, archive_status, rank=idx, video_path=abs_path)
+        _current_generation = None
         manifest.append(info)
         atomic_write_json(MANIFEST, manifest)
         print(
@@ -255,6 +261,23 @@ def main() -> int:
     print('BATCH_TOP5_DONE', flush=True)
     print('MANIFEST=', str(MANIFEST), flush=True)
     return 0
+
+
+def main() -> int:
+    global _current_generation
+    _current_generation = None
+    try:
+        return _main_impl()
+    except Exception:
+        current = _current_generation
+        _current_generation = None
+        if current is not None:
+            article, rank = current
+            try:
+                mark_shorts_status(article, 'needs_review', rank=rank)
+            except Exception:
+                pass
+        raise
 
 
 if __name__ == '__main__':

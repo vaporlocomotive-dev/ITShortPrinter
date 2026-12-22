@@ -13,6 +13,7 @@ from classes.YouTube import YouTube
 from classes.youtube_review import build_structure_quality_fields, extract_video_review_frame, review_archive_status
 from config import get_env_var, get_image_provider, get_nanobanana2_model, get_subtitle_max_chars, get_tts_provider
 from news.archive import init_archive, mark_shorts_status, parse_article_payload
+from news.duplicate_guard import atomic_write_json
 from project_paths import project_root
 
 ROOT = project_root()
@@ -157,14 +158,17 @@ def select_articles(per_day: int = 5) -> list[dict]:
 
     run_info['selected_count'] = len(selected)
     run_info['skipped_upload_history'] = skipped_history
-    RUN_INFO.write_text(json.dumps(run_info, ensure_ascii=False, indent=2), encoding='utf-8')
+    atomic_write_json(RUN_INFO, run_info)
     print('RUN_INFO=', str(RUN_INFO), flush=True)
     print('TARGET_DATES_KST=', ','.join(target_dates), flush=True)
     print('SKIPPED_UPLOAD_HISTORY=', skipped_history, flush=True)
     return selected
 
 
-def main() -> int:
+_current_generation: tuple[dict, int | None] | None = None
+
+
+def _main_impl() -> int:
     print('YESTERDAY_TODAY_TOP5_GENERATION_START', flush=True)
     print('out_dir=', OUT_DIR, flush=True)
     print('image_provider=', get_image_provider(), flush=True)
@@ -188,6 +192,8 @@ def main() -> int:
         label_date = article.get('selection_label_date') or 'unknown-date'
         daily_rank = article.get('daily_rank_ungenerated') or idx
         print(f'GENERATE_{idx}_START|date={label_date}|daily_rank={daily_rank}', flush=True)
+        global _current_generation
+        _current_generation = (article, daily_rank)
         mark_shorts_status(article, 'selected', rank=daily_rank)
         yt = YouTube.for_local_generation(niche='Korean IT News', language='Korean')
         path = yt.generate_video_from_news(TTS(), article)
@@ -276,8 +282,9 @@ def main() -> int:
             'review_used_temp_copy': review['used_temp_copy'],
         }
         mark_shorts_status(article, archive_status, rank=daily_rank, video_path=abs_path)
+        _current_generation = None
         manifest.append(info)
-        MANIFEST.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
+        atomic_write_json(MANIFEST, manifest)
         print(
             f"GENERATE_{idx}_DONE|date={label_date}|daily_rank={daily_rank}|path={abs_path}|"
             f"duration={info['duration']}|bytes={info['bytes']}|review_status={archive_status}",
@@ -286,6 +293,23 @@ def main() -> int:
     print('YESTERDAY_TODAY_TOP5_GENERATION_DONE', flush=True)
     print('MANIFEST=', str(MANIFEST), flush=True)
     return 0
+
+
+def main() -> int:
+    global _current_generation
+    _current_generation = None
+    try:
+        return _main_impl()
+    except Exception:
+        current = _current_generation
+        _current_generation = None
+        if current is not None:
+            article, rank = current
+            try:
+                mark_shorts_status(article, 'needs_review', rank=rank)
+            except Exception:
+                pass
+        raise
 
 
 if __name__ == '__main__':

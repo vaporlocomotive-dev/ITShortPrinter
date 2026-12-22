@@ -3,10 +3,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
+from uuid import uuid4
 
 from config import get_youtube_channel_config
 from youtube_api.auth import DEFAULT_SCOPES, get_credentials, youtube_analytics_service, youtube_data_service
@@ -349,14 +351,38 @@ def collect_performance_report(days: int = 28, max_videos: int = 50) -> dict[str
     }
 
 
+def _write_text_atomic(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = path.with_name(f".{path.name}.{os.getpid()}.{uuid4().hex[:8]}.tmp")
+    try:
+        temp_path.write_text(content, encoding="utf-8")
+        for attempt in range(8):
+            try:
+                os.replace(temp_path, path)
+                break
+            except PermissionError:
+                if attempt == 7:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
+    except Exception:
+        try:
+            temp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def write_report_files(report: dict[str, Any], output_dir: Path | None = None) -> dict[str, str]:
     output_dir = output_dir or REPORTS_DIR
     output_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     json_path = output_dir / f"youtube_performance_{stamp}.json"
     md_path = output_dir / f"youtube_performance_{stamp}.md"
-    json_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    md_path.write_text(render_markdown_report(report), encoding="utf-8")
+    _write_text_atomic(
+        json_path,
+        json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False),
+    )
+    _write_text_atomic(md_path, render_markdown_report(report))
     return {"json": str(json_path), "markdown": str(md_path)}
 
 

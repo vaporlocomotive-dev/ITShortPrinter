@@ -326,8 +326,8 @@ class YouTube:
                 "review_data": review_data,
                 "final_script": final_script,
             }
-            with open(path, "w", encoding="utf-8") as file:
-                json.dump(payload, file, ensure_ascii=False, indent=2)
+            # Write atomically so interrupted reviews do not leave partial artifacts.
+            _write_json_atomic(path, payload)
             if get_verbose():
                 print(colored(f"=> Saved script review: {path}", "green"))
         except Exception as exc:

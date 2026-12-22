@@ -12,6 +12,7 @@ from classes.YouTube import YouTube
 from classes.youtube_review import build_structure_quality_fields, extract_video_review_frame, review_archive_status
 from config import get_env_var, get_image_provider, get_nanobanana2_model, get_subtitle_max_chars, get_tts_provider
 from news.archive import init_archive, mark_shorts_status, parse_article_payload
+from news.duplicate_guard import atomic_write_json
 from project_paths import project_root
 
 ROOT = project_root()
@@ -106,7 +107,10 @@ def select_daily_articles(per_day: int = 2) -> list[dict]:
     return selected
 
 
-def main() -> int:
+_current_generation: tuple[dict, int | None] | None = None
+
+
+def _main_impl() -> int:
     print('DAILY2_ARCHIVE_GENERATION_START', flush=True)
     print('image_provider=', get_image_provider(), flush=True)
     print('image_model=', get_nanobanana2_model(), flush=True)
@@ -130,6 +134,8 @@ def main() -> int:
         archive_date = article.get('archive_date') or 'unknown-date'
         daily_rank = article.get('daily_rank_ungenerated') or idx
         print(f'GENERATE_{idx}_START|date={archive_date}|daily_rank={daily_rank}', flush=True)
+        global _current_generation
+        _current_generation = (article, daily_rank)
         mark_shorts_status(article, 'selected', rank=daily_rank)
 
         yt = YouTube.for_local_generation(niche='Korean IT News', language='Korean')
@@ -220,8 +226,9 @@ def main() -> int:
         }
 
         mark_shorts_status(article, archive_status, rank=daily_rank, video_path=abs_path)
+        _current_generation = None
         manifest.append(info)
-        MANIFEST.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
+        atomic_write_json(MANIFEST, manifest)
         print(
             f"GENERATE_{idx}_DONE|date={archive_date}|daily_rank={daily_rank}|path={abs_path}|"
             f"duration={info['duration']}|bytes={info['bytes']}|review_status={archive_status}",
@@ -231,6 +238,23 @@ def main() -> int:
     print('DAILY2_ARCHIVE_GENERATION_DONE', flush=True)
     print('MANIFEST=', str(MANIFEST), flush=True)
     return 0
+
+
+def main() -> int:
+    global _current_generation
+    _current_generation = None
+    try:
+        return _main_impl()
+    except Exception:
+        current = _current_generation
+        _current_generation = None
+        if current is not None:
+            article, rank = current
+            try:
+                mark_shorts_status(article, 'needs_review', rank=rank)
+            except Exception:
+                pass
+        raise
 
 
 if __name__ == '__main__':

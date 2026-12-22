@@ -1,6 +1,8 @@
 import math
 import os
 import re
+import time
+from uuid import uuid4
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -224,19 +226,36 @@ def write_script_srt(
     duration_seconds: float,
     max_chars: int = 24,
 ) -> str:
-    """Write deterministic SRT subtitles from a narration script."""
+    """Write deterministic SRT subtitles from a narration script atomically."""
     path_str = os.fspath(srt_path)
-    parent = os.path.dirname(path_str)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    with open(path_str, "w", encoding="utf-8") as file:
-        file.write(
-            build_script_srt_content(
-                script,
-                duration_seconds=duration_seconds,
-                max_chars=max_chars,
-            )
-        )
+    parent = os.path.dirname(path_str) or "."
+    os.makedirs(parent, exist_ok=True)
+    tmp_path = os.path.join(
+        parent,
+        f".{os.path.basename(path_str)}.{os.getpid()}.{uuid4().hex[:8]}.tmp",
+    )
+    content = build_script_srt_content(
+        script,
+        duration_seconds=duration_seconds,
+        max_chars=max_chars,
+    )
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as file:
+            file.write(content)
+        for attempt in range(8):
+            try:
+                os.replace(tmp_path, path_str)
+                break
+            except PermissionError:
+                if attempt == 7:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
     return path_str
 
 
