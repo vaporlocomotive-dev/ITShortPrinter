@@ -68,6 +68,19 @@ def _json_dumps(value: object) -> str:
     return json.dumps(value if value is not None else [], ensure_ascii=False, sort_keys=True)
 
 
+def parse_article_payload(payload_json: object) -> dict:
+    """Decode an archived article payload, returning an empty dict for invalid shapes."""
+    if isinstance(payload_json, dict):
+        return dict(payload_json)
+    if not isinstance(payload_json, str) or not payload_json.strip():
+        return {}
+    try:
+        parsed = json.loads(payload_json)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
 def _connect(db_path: str | Path | None = None) -> sqlite3.Connection:
     path = Path(db_path) if db_path else _default_db_path()
     path.parent.mkdir(parents=True, exist_ok=True)

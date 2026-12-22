@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import uuid
 from pathlib import Path
 from typing import Iterable
@@ -128,7 +129,14 @@ def save_credentials(creds: Credentials) -> None:
             os.chmod(temp_path, 0o600)
         except OSError:
             pass
-        os.replace(temp_path, TOKEN_PATH)
+        for attempt in range(8):
+            try:
+                os.replace(temp_path, TOKEN_PATH)
+                break
+            except PermissionError:
+                if attempt == 7:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
     except Exception:
         try:
             temp_path.unlink(missing_ok=True)

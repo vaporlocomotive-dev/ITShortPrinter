@@ -165,6 +165,10 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("fixture must be a JSON object")
         videos = fixture.get("videos", [])
         analytics = fixture.get("analytics", {})
+        if not isinstance(videos, list):
+            parser.error("fixture videos must be a list")
+        if not isinstance(analytics, dict):
+            parser.error("fixture analytics must be an object")
     else:
         videos, analytics = _live_inputs(
             max(1, min(50, args.max_videos)),

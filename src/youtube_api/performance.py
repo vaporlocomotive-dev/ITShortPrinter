@@ -73,6 +73,8 @@ def load_upload_history(path: Path = UPLOAD_HISTORY_PATH) -> list[dict[str, Any]
 def upload_history_by_video_id(history: Iterable[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     mapped: dict[str, dict[str, Any]] = {}
     for item in history:
+        if not isinstance(item, dict):
+            continue
         vid = parse_video_id(item.get("uploaded_url"))
         if vid:
             mapped[vid] = item

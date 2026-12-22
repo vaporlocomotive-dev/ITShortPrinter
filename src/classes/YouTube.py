@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 from utils import *
 from cache import *
-from cache import _write_json_atomic
+from cache import _read_json_dict, _write_json_atomic
 from .Tts import TTS
 from llm_provider import generate_text
 from gemini_image import generate_gemini_image_bytes
@@ -861,11 +861,7 @@ class YouTube:
         os.makedirs(os.path.dirname(cache), exist_ok=True)
 
         if os.path.exists(cache):
-            try:
-                with open(cache, "r", encoding="utf-8") as file:
-                    previous_json = json.loads(file.read() or "{}")
-            except json.JSONDecodeError:
-                previous_json = {}
+            previous_json = _read_json_dict(cache)
         else:
             previous_json = {}
 
@@ -1433,20 +1429,12 @@ class YouTube:
         os.makedirs(os.path.dirname(cache), exist_ok=True)
         if not os.path.exists(cache):
             # Create the cache file
-            with open(cache, "w", encoding="utf-8") as file:
-                json.dump({"accounts": []}, file, indent=4, ensure_ascii=False)
+            _write_json_atomic(cache, {"accounts": []})
             return []
 
         videos = []
         # Read the cache file
-        try:
-            with open(cache, "r", encoding="utf-8") as file:
-                previous_json = json.loads(file.read() or "{}")
-        except json.JSONDecodeError:
-            previous_json = {}
-
-        if not isinstance(previous_json, dict):
-            previous_json = {}
+        previous_json = _read_json_dict(cache)
         accounts = previous_json.get("accounts", [])
         if not isinstance(accounts, list):
             accounts = []

@@ -1,6 +1,7 @@
 import json
 import os
 import tempfile
+import time
 
 from typing import List
 from config import ROOT_DIR
@@ -25,8 +26,15 @@ def _write_json_atomic(path: str, payload: dict) -> None:
             tmp_file.write(serialized)
             tmp_file.flush()
             os.fsync(tmp_file.fileno())
-        os.replace(tmp_path, path)
-        tmp_path = None
+        for attempt in range(8):
+            try:
+                os.replace(tmp_path, path)
+                tmp_path = None
+                break
+            except PermissionError:
+                if attempt == 7:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
     finally:
         if tmp_path is not None:
             try:
@@ -119,7 +127,9 @@ def get_accounts(provider: str) -> List[dict]:
 
     parsed = _read_json_dict(cache_path)
     accounts = parsed.get('accounts', [])
-    return accounts if isinstance(accounts, list) else []
+    if not isinstance(accounts, list):
+        return []
+    return [account for account in accounts if isinstance(account, dict)]
 
 def add_account(provider: str, account: dict) -> None:
     """
@@ -183,7 +193,9 @@ def get_products() -> List[dict]:
 
     parsed = _read_json_dict(get_afm_cache_path())
     products = parsed.get("products", [])
-    return products if isinstance(products, list) else []
+    if not isinstance(products, list):
+        return []
+    return [product for product in products if isinstance(product, dict)]
     
 def add_product(product: dict) -> None:
     """
@@ -311,4 +323,4 @@ def get_latest_news_candidates() -> List[dict]:
     if not isinstance(candidates, list):
         return []
 
-    return candidates
+    return [candidate for candidate in candidates if isinstance(candidate, dict)]

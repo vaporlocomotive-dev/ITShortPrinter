@@ -11,7 +11,7 @@ from classes.Tts import TTS
 from classes.YouTube import YouTube
 from classes.youtube_review import build_structure_quality_fields, extract_video_review_frame, review_archive_status
 from config import get_env_var, get_image_provider, get_nanobanana2_model, get_subtitle_max_chars, get_tts_provider
-from news.archive import init_archive, mark_shorts_status
+from news.archive import init_archive, mark_shorts_status, parse_article_payload
 from project_paths import project_root
 
 ROOT = project_root()
@@ -39,12 +39,14 @@ def _load_upload_history() -> tuple[set[str], set[str]]:
     titles = {
         _norm(item.get(field))
         for item in data
+        if isinstance(item, dict)
         for field in ('article_title', 'title')
         if item.get(field)
     }
     urls = {
         _norm(item.get(field))
         for item in data
+        if isinstance(item, dict)
         for field in ('article_url', 'url')
         if item.get(field)
     }
@@ -82,10 +84,7 @@ def select_daily_articles(per_day: int = 2) -> list[dict]:
         if (title_norm and title_norm in history_titles) or (url_norm and url_norm in history_urls):
             skipped_history += 1
             continue
-        try:
-            article = json.loads(row['payload_json'] or '{}')
-        except json.JSONDecodeError:
-            article = {}
+        article = parse_article_payload(row['payload_json'])
         article.update(
             {
                 'id': row['id'],

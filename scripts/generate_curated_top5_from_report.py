@@ -43,7 +43,10 @@ def main() -> list[dict]:
     print('tts_provider=', get_tts_provider(), flush=True)
     print('google_key_visible=', bool(get_env_var('GOOGLE_API_KEY')), flush=True)
 
-    articles = json.loads(REPORT.read_text(encoding='utf-8'))
+    raw_articles = json.loads(REPORT.read_text(encoding='utf-8'))
+    if not isinstance(raw_articles, list):
+        raise SystemExit('Curated news report must contain a JSON array')
+    articles = [article for article in raw_articles if isinstance(article, dict)]
     by_title = {norm(a.get('title', '')): a for a in articles}
     selected = []
     for title in TARGET_TITLES:

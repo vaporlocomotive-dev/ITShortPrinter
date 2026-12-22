@@ -28,8 +28,11 @@ class Round5RuntimeAndMediaTests(unittest.TestCase):
 
     def test_dependabot_ignores_moviepy_major_and_requirements_declares_imageio_ffmpeg(self):
         dependabot = (PROJECT_ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8")
-        self.assertIn('dependency-name: "moviepy"', dependabot)
-        self.assertIn('update-types: ["version-update:semver-major"]', dependabot)
+        self.assertRegex(dependabot, r'dependency-name:\s*["\']?moviepy["\']?')
+        self.assertRegex(
+            dependabot,
+            r'update-types:\s*(?:\[\s*)?(?:-\s*)?["\']?version-update:semver-major["\']?',
+        )
 
         reqs = [
             line.strip()

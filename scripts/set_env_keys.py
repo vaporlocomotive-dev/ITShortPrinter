@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import getpass
 import os
+import time
 import uuid
 from pathlib import Path
 
@@ -96,7 +97,14 @@ def write_env_atomic(env_path: Path, content: str) -> None:
             os.chmod(temp_path, 0o600)
         except OSError:
             pass
-        os.replace(temp_path, env_path)
+        for attempt in range(8):
+            try:
+                os.replace(temp_path, env_path)
+                break
+            except PermissionError:
+                if attempt == 7:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
     except Exception:
         try:
             temp_path.unlink(missing_ok=True)

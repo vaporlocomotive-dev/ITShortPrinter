@@ -26,7 +26,7 @@ from classes.youtube_review import (  # noqa: E402
     review_archive_status,
 )
 from config import get_subtitle_max_chars  # noqa: E402
-from news.archive import init_archive  # noqa: E402
+from news.archive import init_archive, parse_article_payload  # noqa: E402
 from news.collector import (  # noqa: E402
     collect_product_launch_news,
     collect_ranked_news,
@@ -309,10 +309,7 @@ def _history_keys(history: list[dict]) -> tuple[set[str], set[str]]:
 
 
 def _row_to_archive_article(row: sqlite3.Row) -> dict[str, Any]:
-    try:
-        article = json.loads(row["payload_json"] or "{}")
-    except json.JSONDecodeError:
-        article = {}
+    article = parse_article_payload(row["payload_json"])
     row_source_id = row["source_id"] if "source_id" in row.keys() else ""
     article.update(
         {

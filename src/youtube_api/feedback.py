@@ -108,6 +108,8 @@ def merge_48h_snapshots(
     positions = {_video_id(row): index for index, row in enumerate(rows) if _video_id(row)}
 
     for video in videos:
+        if not isinstance(video, dict):
+            continue
         video_id = _video_id(video)
         published = video.get("published_at") or video.get("publishedAt")
         if not video_id or not published:
@@ -126,7 +128,11 @@ def merge_48h_snapshots(
                 rows[old_index]["topic_bucket"] = new_bucket
             continue
 
-        raw_analytics = analytics_by_video.get(video_id)
+        raw_analytics = (
+            analytics_by_video.get(video_id)
+            if isinstance(analytics_by_video, dict)
+            else None
+        )
         analytics_available = _has_usable_analytics(raw_analytics)
         analytics = raw_analytics if isinstance(raw_analytics, dict) else {}
         row = {

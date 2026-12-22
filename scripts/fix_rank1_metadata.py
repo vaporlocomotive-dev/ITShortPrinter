@@ -45,6 +45,8 @@ def load_safe_metadata(manifest_path: Path, item_index: int = 0) -> tuple[str, s
     if not isinstance(items, list) or not (0 <= item_index < len(items)):
         raise ValueError(f"Manifest {manifest_path} does not contain item index {item_index}")
     item = items[item_index]
+    if not isinstance(item, dict):
+        raise ValueError(f"Manifest {manifest_path} item #{item_index} is not an object")
     metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
     raw_title = str(metadata.get("title") or item.get("article_title") or "").strip()
     if not raw_title or is_hex_uuid_title(raw_title):

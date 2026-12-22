@@ -2,10 +2,10 @@ import re
 import sys
 import time
 import os
-import json
 import uuid
 
 from cache import *
+from cache import _read_json_dict, _write_json_atomic
 from config import *
 from status import *
 from llm_provider import generate_text
@@ -155,23 +155,21 @@ class Twitter:
             os.makedirs(cache_dir, exist_ok=True)
         if not os.path.exists(cache_path):
             # Create the cache file
-            with open(cache_path, "w", encoding="utf-8") as file:
-                json.dump({"accounts": []}, file, indent=4, ensure_ascii=False)
+            _write_json_atomic(cache_path, {"accounts": []})
+            return []
 
-        with open(cache_path, "r", encoding="utf-8") as file:
-            parsed = json.load(file)
-
-            # Find our account
-            accounts = parsed.get("accounts", [])
-            for account in accounts:
-                if account.get("id") == self.account_uuid:
-                    posts = account.get("posts")
-
-                    if posts is None:
-                        return []
-
-                    # Return the posts
-                    return posts
+        parsed = _read_json_dict(cache_path)
+        accounts = parsed.get("accounts", [])
+        if not isinstance(accounts, list):
+            return []
+        for account in accounts:
+            if not isinstance(account, dict):
+                continue
+            if account.get("id") == self.account_uuid:
+                posts = account.get("posts")
+                if not isinstance(posts, list):
+                    return []
+                return posts
 
         return []
 
@@ -189,30 +187,26 @@ class Twitter:
         self.get_posts()
         cache_path = get_twitter_cache_path()
 
-        with open(cache_path, "r", encoding="utf-8") as file:
-            previous_json = json.loads(file.read() or '{"accounts": []}')
+        previous_json = _read_json_dict(cache_path)
+        accounts = previous_json.get("accounts", [])
+        if not isinstance(accounts, list):
+            accounts = []
+            previous_json["accounts"] = accounts
 
         # Find our account
-        accounts = previous_json.get("accounts", [])
         for account in accounts:
+            if not isinstance(account, dict):
+                continue
             if account.get("id") == self.account_uuid:
-                if account.get("posts") is None:
-                    account["posts"] = []
-                account["posts"].append(post)
+                posts = account.get("posts")
+                if not isinstance(posts, list):
+                    posts = []
+                    account["posts"] = posts
+                posts.append(post)
+                break
 
         # Commit changes atomically after the read handle is closed
-        temp_path = f"{cache_path}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
-        try:
-            with open(temp_path, "w", encoding="utf-8") as f:
-                json.dump(previous_json, f, ensure_ascii=False, indent=4)
-            os.replace(temp_path, cache_path)
-        except Exception:
-            try:
-                if os.path.exists(temp_path):
-                    os.remove(temp_path)
-            except OSError:
-                pass
-            raise
+        _write_json_atomic(cache_path, previous_json)
 
     def quit(self) -> None:
         """Quit the Firefox browser safely."""

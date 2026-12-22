@@ -22,6 +22,16 @@ HEX_UUID_TITLE_RE = re.compile(
     r"^(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{8}[- ][0-9a-fA-F]{4}[- ][0-9a-fA-F]{4}[- ][0-9a-fA-F]{4}[- ][0-9a-fA-F]{12})(?:\.[A-Za-z0-9]+)?$"
 )
 INVALID_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+WINDOWS_RESERVED_FILENAME_STEMS = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
 
 VISIBILITY_OPTIONS = {
     "public": {
@@ -53,9 +63,15 @@ def safe_video_filename(title: str, suffix: str = ".mp4") -> str:
     normalized = unicodedata.normalize("NFC", clean_title(title))
     normalized = INVALID_FILENAME_CHARS_RE.sub(" ", normalized)
     normalized = re.sub(r"\s+", " ", normalized).strip(" .")
+    if len(normalized) > 90:
+        normalized = normalized[:90].rstrip(" .")
     if not normalized or is_hex_uuid_title(normalized):
         raise ValueError("A human-readable non-hex video title is required for the upload filename")
-    return f"{normalized[:90]}{suffix}"
+    first_part, *rest_parts = normalized.split(".", 1)
+    if first_part.upper() in WINDOWS_RESERVED_FILENAME_STEMS:
+        suffix_part = f".{rest_parts[0]}" if rest_parts else ""
+        normalized = f"{first_part}_{suffix_part}"[:90].rstrip(" .")
+    return f"{normalized}{suffix}"
 
 
 def prepare_upload_video_file(video_path: str, title: str, staging_dir: str | Path) -> str:
