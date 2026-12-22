@@ -13,6 +13,7 @@ from youtube_studio import click_publish_or_done
 from youtube_studio import go_to_visibility_step
 from youtube_studio import is_hex_uuid_title
 from youtube_studio import open_first_draft
+from youtube_studio import read_opened_draft_title
 from youtube_studio import select_visibility_radio
 from youtube_studio import studio_channel_url
 from youtube_studio import verify_expected_studio_channel
@@ -34,6 +35,11 @@ def publish_opened_draft(driver, idx: int, title: str) -> dict:
 
     print(f"PUBLISH_{idx}_OPENED|title={cleaned}", flush=True)
     time.sleep(8)
+    opened_title = read_opened_draft_title(driver)
+    if opened_title is not None and clean_title(opened_title) != cleaned:
+        raise RuntimeError(
+            f"Opened draft title mismatch: row={cleaned!r}, dialog={opened_title!r}"
+        )
     if not go_to_visibility_step(driver, VISIBILITY, max_steps=4):
         raise RuntimeError("Could not reach visibility step")
 
@@ -50,10 +56,13 @@ def publish_opened_draft(driver, idx: int, title: str) -> dict:
         raise RuntimeError("Could not click Save/Done")
 
     time.sleep(8)
+    published_url = capture_video_url(driver) or url
+    if not published_url:
+        raise RuntimeError("Could not verify saved unlisted video URL")
     return {
         "sequence": idx,
         "title": cleaned,
-        "url": url,
+        "url": published_url,
         "visibility": VISIBILITY,
         "screenshot": screenshot,
     }

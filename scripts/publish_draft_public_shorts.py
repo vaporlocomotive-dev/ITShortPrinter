@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import time
 from pathlib import Path
 
@@ -20,6 +19,7 @@ from youtube_studio import click_publish_or_done
 from youtube_studio import go_to_visibility_step
 from youtube_studio import is_hex_uuid_title
 from youtube_studio import open_first_draft
+from youtube_studio import read_opened_draft_title
 from youtube_studio import select_visibility_radio
 from youtube_studio import studio_channel_url
 from youtube_studio import verify_expected_studio_channel
@@ -89,37 +89,6 @@ def validate_draft_for_public_publish(title: str, approved_titles: set[str]) -> 
             f"Refusing to publish drafts publicly: draft title is not in reviewed manifest ({cleaned!r})"
         )
     return cleaned
-
-
-def read_opened_draft_title(driver) -> str | None:
-    """Best-effort read of the opened Studio edit dialog title textbox."""
-    selectors = (
-        (By.CSS_SELECTOR, "ytcp-video-title #textbox, ytcp-video-title [contenteditable='true']"),
-        (By.ID, "textbox"),
-    )
-    for by, selector in selectors:
-        try:
-            elements = driver.find_elements(by, selector)
-        except Exception:
-            continue
-        if not elements:
-            continue
-        element = elements[0]
-        raw_text = getattr(element, "text", "")
-        text = re.sub(r"\s+", " ", raw_text).strip() if isinstance(raw_text, str) else ""
-        if not text:
-            try:
-                script_text = driver.execute_script(
-                    "return (arguments[0].innerText || arguments[0].textContent || '').trim();",
-                    element,
-                )
-            except Exception:
-                script_text = ""
-            if isinstance(script_text, str):
-                text = re.sub(r"\s+", " ", script_text).strip()
-        if text:
-            return text
-    return None
 
 
 def main() -> int:

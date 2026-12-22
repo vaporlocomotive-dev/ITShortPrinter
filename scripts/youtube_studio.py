@@ -475,6 +475,39 @@ def capture_video_url(driver) -> str | None:
     return None
 
 
+def read_opened_draft_title(driver) -> str | None:
+    """Best-effort read of the opened Studio edit dialog title textbox."""
+    selectors = (
+        (By.CSS_SELECTOR, "ytcp-video-title #textbox, ytcp-video-title [contenteditable='true']"),
+        (By.ID, "textbox"),
+    )
+    for by, selector in selectors:
+        try:
+            elements = driver.find_elements(by, selector)
+            if not isinstance(elements, (list, tuple)):
+                elements = list(elements)
+        except Exception:
+            continue
+        if not elements:
+            continue
+        element = elements[0]
+        raw_text = getattr(element, "text", "")
+        text = re.sub(r"\s+", " ", raw_text).strip() if isinstance(raw_text, str) else ""
+        if not text:
+            try:
+                script_text = driver.execute_script(
+                    "return (arguments[0].innerText || arguments[0].textContent || '').trim();",
+                    element,
+                )
+            except Exception:
+                script_text = ""
+            if isinstance(script_text, str):
+                text = re.sub(r"\s+", " ", script_text).strip()
+        if text:
+            return text
+    return None
+
+
 def capture_latest_video_url_from_shorts_page(driver) -> str | None:
     driver.get(SHORTS_CONTENT_URL)
     time.sleep(8)
