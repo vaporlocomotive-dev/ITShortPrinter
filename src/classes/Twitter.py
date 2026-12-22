@@ -188,12 +188,13 @@ class Twitter:
         cache_path = get_twitter_cache_path()
 
         previous_json = _read_json_dict(cache_path)
-        accounts = previous_json.get("accounts", [])
+        accounts = previous_json.get("accounts")
         if not isinstance(accounts, list):
             accounts = []
             previous_json["accounts"] = accounts
 
         # Find our account
+        found = False
         for account in accounts:
             if not isinstance(account, dict):
                 continue
@@ -203,7 +204,11 @@ class Twitter:
                     posts = []
                     account["posts"] = posts
                 posts.append(post)
+                found = True
                 break
+
+        if not found:
+            accounts.append({"id": self.account_uuid, "posts": [post]})
 
         # Commit changes atomically after the read handle is closed
         _write_json_atomic(cache_path, previous_json)

@@ -533,6 +533,27 @@ class NewsPipeline:
         response.raise_for_status()
         document = response.text
         base_url = self._resolved_response_url(response, url)
+        allowed_domains = self.SOURCE_CONFIG.get(source, {}).get("allowed_domains") or set()
+        if allowed_domains and source != "google_news_technology":
+            parsed_final = urlparse(base_url)
+            try:
+                final_port = parsed_final.port
+            except ValueError:
+                final_port = -1
+            expected_default_port = 443 if parsed_final.scheme == "https" else 80
+            final_host = (parsed_final.hostname or "").lower()
+            if (
+                parsed_final.scheme not in {"http", "https"}
+                or parsed_final.username is not None
+                or parsed_final.password is not None
+                or "@" in parsed_final.netloc
+                or final_port not in (None, expected_default_port)
+                or final_host not in allowed_domains
+            ):
+                warning(
+                    f"Refusing off-domain redirected article for {source}: {base_url}"
+                )
+                return None
 
         title = self._extract_title(document)
         published_at = self._extract_published_at(document, source)

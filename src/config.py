@@ -348,9 +348,11 @@ def get_max_image_prompts() -> int:
         max_prompts (int): Prompt cap
     """
     value = get_config_value("max_image_prompts", 5)
+    if isinstance(value, bool):
+        return 5
     try:
         return max(1, int(value))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 5
 
 
@@ -446,7 +448,17 @@ def get_scraper_timeout() -> int:
     Returns:
         timeout (int): The timeout
     """
-    return get_config_value("scraper_timeout", 300) or 300
+    value = get_config_value("scraper_timeout", 300)
+    if isinstance(value, bool):
+        return 300
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return 300
+    if not math.isfinite(parsed) or parsed <= 0:
+        return 300
+    result = int(parsed)
+    return result if result > 0 else 300
 
 def get_outreach_message_subject() -> str:
     """
@@ -533,9 +545,11 @@ def get_whisper_compute_type() -> str:
 def get_subtitle_max_chars() -> int:
     """Return the preferred maximum characters per rendered subtitle chunk."""
     value = get_config_value("subtitle_max_chars", 24)
+    if isinstance(value, bool):
+        return 24
     try:
         return min(40, max(10, int(value)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 24
 
 
@@ -705,15 +719,23 @@ def get_news_pipeline_config() -> dict:
         raw_weights = {}
     scoring_weights = defaults["scoring_weights"].copy()
     for key in scoring_weights:
+        raw_val = raw_weights.get(key, scoring_weights[key])
+        if isinstance(raw_val, bool):
+            continue
         try:
-            scoring_weights[key] = float(raw_weights.get(key, scoring_weights[key]))
+            parsed = float(raw_val)
         except (TypeError, ValueError):
-            pass
+            continue
+        if math.isfinite(parsed):
+            scoring_weights[key] = parsed
 
     def read_int(key: str) -> int:
+        raw_val = raw_config.get(key, defaults[key])
+        if isinstance(raw_val, bool):
+            return defaults[key]
         try:
-            return max(1, int(raw_config.get(key, defaults[key])))
-        except (TypeError, ValueError):
+            return max(1, int(raw_val))
+        except (TypeError, ValueError, OverflowError):
             return defaults[key]
 
     raw_priority_keywords = raw_config.get(
@@ -837,9 +859,11 @@ def get_post_bridge_config() -> dict:
     normalized_account_ids = []
     if isinstance(raw_account_ids, list):
         for account_id in raw_account_ids:
+            if isinstance(account_id, bool):
+                continue
             try:
                 normalized_account_ids.append(int(account_id))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
 
     raw_api_key = raw_config.get("api_key")

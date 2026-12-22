@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import re
+from urllib.parse import urlparse
 
 from utils import DEFAULT_MAX_HTTP_BYTES, safe_http_request, validate_public_http_url
 
@@ -95,7 +96,19 @@ def generate_gemini_image_bytes(
         import requests as requests_module
         requests = requests_module
 
-    validated_base_url = validate_public_http_url(base_url, resolve_dns=False).rstrip("/")
+    validated_base_url = validate_public_http_url(base_url, resolve_dns=False)
+    parsed_base = urlparse(validated_base_url)
+    if (
+        parsed_base.scheme.lower() != "https"
+        or parsed_base.query
+        or parsed_base.fragment
+        or "?" in validated_base_url
+        or "#" in validated_base_url
+    ):
+        raise ValueError(
+            f"Gemini API base_url must use https without query or fragment: {base_url!r}"
+        )
+    validated_base_url = validated_base_url.rstrip("/")
     normalized_model = _validate_gemini_model_name(model)
     endpoint = f"{validated_base_url}/models/{normalized_model}:generateContent"
     response = safe_http_request(

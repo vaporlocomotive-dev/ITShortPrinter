@@ -22,6 +22,7 @@ HEX_UUID_TITLE_RE = re.compile(
     r"^(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{8}[- ][0-9a-fA-F]{4}[- ][0-9a-fA-F]{4}[- ][0-9a-fA-F]{4}[- ][0-9a-fA-F]{12})(?:\.[A-Za-z0-9]+)?$"
 )
 INVALID_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+PUBLIC_PUBLISH_LABELS = ("게시", "Publish")
 WINDOWS_RESERVED_FILENAME_STEMS = frozenset(
     {
         "CON",
@@ -68,9 +69,9 @@ def safe_video_filename(title: str, suffix: str = ".mp4") -> str:
     if not normalized or is_hex_uuid_title(normalized):
         raise ValueError("A human-readable non-hex video title is required for the upload filename")
     first_part, *rest_parts = normalized.split(".", 1)
-    if first_part.upper() in WINDOWS_RESERVED_FILENAME_STEMS:
+    if first_part.rstrip(" .").upper() in WINDOWS_RESERVED_FILENAME_STEMS:
         suffix_part = f".{rest_parts[0]}" if rest_parts else ""
-        normalized = f"{first_part}_{suffix_part}"[:90].rstrip(" .")
+        normalized = f"{first_part.rstrip(' .')}_{suffix_part}"[:90].rstrip(" .")
     return f"{normalized}{suffix}"
 
 
@@ -403,14 +404,25 @@ def click_publish_or_done(
     debug_label: str,
     retry_delay: int = 0,
     attempts: int = 1,
+    allowed_labels: tuple[str, ...] | None = None,
 ) -> bool:
+    default_labels = ("게시", "Publish", "저장", "Save")
+    label_filter = tuple(allowed_labels) if allowed_labels is not None else None
+    matched_labels = default_labels if label_filter is None else label_filter
     candidates = []
     for attempt in range(max(1, attempts)):
         if retry_delay and attempt > 0:
             time.sleep(retry_delay)
 
         candidates = []
-        candidates.extend(driver.find_elements(By.ID, "done-button"))
+        done_buttons = driver.find_elements(By.ID, "done-button")
+        if label_filter is not None:
+            done_buttons = [
+                button
+                for button in done_buttons
+                if (getattr(button, "text", "") or "").strip() in label_filter
+            ]
+        candidates.extend(done_buttons)
         candidates.extend(
             [
                 button
@@ -418,7 +430,7 @@ def click_publish_or_done(
                     By.CSS_SELECTOR,
                     "ytcp-button, tp-yt-paper-button, button",
                 )
-                if button.text.strip() in ("게시", "Publish", "저장", "Save")
+                if (getattr(button, "text", "") or "").strip() in matched_labels
             ]
         )
 
@@ -477,38 +489,82 @@ def capture_latest_video_url_from_shorts_page(driver) -> str | None:
     return None
 
 
+_DRAFT_STATUS_LINES = frozenset({"초안", "draft"})
+_DURATION_LINE_RE = re.compile(r"^\d{1,2}:\d{2}(?::\d{2})?$")
+_STATUS_OR_BADGE_LINES = frozenset(
+    {
+        "초안", "draft", "공개", "public", "일부 공개", "unlisted",
+        "비공개", "private", "예약", "scheduled",
+    }
+)
+
+
+def _row_edit_draft_buttons(row) -> list:
+    try:
+        buttons = row.find_elements(
+            By.CSS_SELECTOR,
+            "ytcp-button, tp-yt-paper-button, button",
+        )
+    except Exception:
+        return []
+    matched = []
+    for button in buttons:
+        text = str(getattr(button, "text", "") or "").strip()
+        if "초안 수정" in text or "edit draft" in text.lower():
+            matched.append(button)
+    return matched
+
+
+def _row_is_actual_draft(row) -> bool:
+    lines = [
+        line.strip()
+        for line in str(getattr(row, "text", "") or "").splitlines()
+        if line.strip()
+    ]
+    if _row_edit_draft_buttons(row):
+        return True
+    non_draft_status = _STATUS_OR_BADGE_LINES - _DRAFT_STATUS_LINES
+    if any(line.casefold() in non_draft_status for line in lines):
+        return False
+    return any(line.casefold() in _DRAFT_STATUS_LINES for line in lines)
+
+
+def _row_title_line(lines: list[str]) -> str:
+    if len(lines) >= 2:
+        candidate = lines[1]
+        if (
+            candidate.casefold() not in _STATUS_OR_BADGE_LINES
+            and not _DURATION_LINE_RE.match(candidate)
+        ):
+            return candidate
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.casefold() in _STATUS_OR_BADGE_LINES:
+            continue
+        if _DURATION_LINE_RE.match(stripped):
+            continue
+        return stripped
+    return ""
+
+
 def open_first_draft(driver) -> str | None:
     WebDriverWait(driver, 120).until(
         EC.presence_of_element_located((By.TAG_NAME, "ytcp-video-row"))
     )
     rows = driver.find_elements(By.TAG_NAME, "ytcp-video-row")
-    draft_rows = [row for row in rows if "초안" in row.text or "Draft" in row.text]
+    draft_rows = [row for row in rows if _row_is_actual_draft(row)]
     if not draft_rows:
         return None
 
     row = draft_rows[0]
-    lines = [line.strip() for line in row.text.splitlines() if line.strip()]
-    title_line = lines[1] if len(lines) >= 2 else ""
+    lines = [line.strip() for line in str(getattr(row, "text", "") or "").splitlines() if line.strip()]
+    title_line = _row_title_line(lines)
     ActionChains(driver).move_to_element(row).perform()
     time.sleep(1)
 
-    buttons = [
-        button
-        for button in row.find_elements(
-            By.CSS_SELECTOR,
-            "ytcp-button, tp-yt-paper-button, button",
-        )
-        if "초안 수정" in button.text or "Edit draft" in button.text
-    ]
-    if not buttons:
-        buttons = [
-            button
-            for button in driver.find_elements(
-                By.CSS_SELECTOR,
-                "ytcp-button, tp-yt-paper-button, button",
-            )
-            if "초안 수정" in button.text or "Edit draft" in button.text
-        ]
+    buttons = _row_edit_draft_buttons(row)
     if not buttons:
         raise RuntimeError("No draft edit button found")
 

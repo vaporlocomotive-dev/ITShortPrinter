@@ -643,6 +643,7 @@ def generate_hermes_cli_image(prompt: str, images: list[str]) -> str | None:
                 model,
             ],
             cwd=ROOT_DIR,
+            stdin=subprocess.DEVNULL,
             text=True,
             encoding="utf-8",
             errors="replace",

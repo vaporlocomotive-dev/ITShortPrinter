@@ -43,7 +43,7 @@ class AffiliateMarketing:
         """
         # Validate affiliate link before launching Firefox
         self.affiliate_link: str = validate_public_http_url(
-            affiliate_link, resolve_dns=False
+            affiliate_link, resolve_dns=True
         )
         self._fp_profile_path: str = fp_profile_path
         self.browser: webdriver.Firefox | None = None
@@ -181,8 +181,10 @@ class AffiliateMarketing:
                 twitter.post(self.pitch)
             finally:
                 try:
-                    if getattr(twitter, "browser", None) is not None:
-                        twitter.browser.quit()
+                    twitter_browser = getattr(twitter, "browser", None)
+                    if twitter_browser is not None:
+                        twitter.browser = None
+                        twitter_browser.quit()
                 except Exception:
                     pass
 

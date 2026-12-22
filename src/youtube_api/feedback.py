@@ -170,6 +170,8 @@ def build_weekly_feedback(
     shrinkage: float = 10.0,
     min_weight: float = 0.85,
     max_weight: float = 1.15,
+    min_age_hours: float = 48.0,
+    max_age_hours: float = 72.0,
 ) -> dict[str, Any]:
     """Build bounded topic multipliers with minimum samples and prior shrinkage."""
     minimum_sample = max(2, int(minimum_sample))
@@ -183,7 +185,7 @@ def build_weekly_feedback(
             not isinstance(row, dict)
             or row.get("status") != "captured"
             or row.get("trainable") is not True
-            or not 48.0 <= actual_age <= 72.0
+            or not min_age_hours <= actual_age <= max_age_hours
         ):
             continue
         bucket = str(row.get("topic_bucket") or "general_it")

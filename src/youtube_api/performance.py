@@ -63,12 +63,12 @@ def to_float(value: Any, default: float = 0.0) -> float:
 
 
 def load_upload_history(path: Path = UPLOAD_HISTORY_PATH) -> list[dict[str, Any]]:
-    if not path.exists():
-        return []
     try:
+        if not path.exists():
+            return []
         data = json.loads(path.read_text(encoding="utf-8"))
         return data if isinstance(data, list) else []
-    except json.JSONDecodeError:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return []
 
 

@@ -150,11 +150,19 @@ def rem_temp_files() -> None:
     mp_dir = os.path.join(ROOT_DIR, ".mp")
     os.makedirs(mp_dir, exist_ok=True)
 
-    for entry in os.scandir(mp_dir):
-        if not entry.is_file():
-            continue
-        if Path(entry.name).suffix.lower() in TEMP_MEDIA_EXTENSIONS:
-            os.remove(entry.path)
+    with os.scandir(mp_dir) as entries:
+        for entry in entries:
+            try:
+                is_file = entry.is_file()
+            except OSError:
+                continue
+            if not is_file:
+                continue
+            if Path(entry.name).suffix.lower() in TEMP_MEDIA_EXTENSIONS:
+                try:
+                    os.remove(entry.path)
+                except (FileNotFoundError, PermissionError):
+                    continue
 
 
 def validate_http_url(url: str) -> str:
@@ -539,16 +547,14 @@ def _copy_base_session_config(
     if base_session is None:
         return
     target_session.headers.clear()
-    if isinstance(getattr(base_session, "headers", None), Mapping):
-        for key, value in base_session.headers.items():
-            if strip_sensitive and str(key).lower() in _SENSITIVE_REDIRECT_HEADERS:
-                continue
-            target_session.headers[key] = value
     target_session.verify = base_session.verify
     target_session.cert = base_session.cert
-    target_session.params = base_session.params
-    target_session.hooks = base_session.hooks
     if not strip_sensitive:
+        if isinstance(getattr(base_session, "headers", None), Mapping):
+            for key, value in base_session.headers.items():
+                target_session.headers[key] = value
+        target_session.params = base_session.params
+        target_session.hooks = base_session.hooks
         target_session.cookies.update(base_session.cookies)
         target_session.auth = base_session.auth
 
@@ -708,6 +714,7 @@ def safe_http_request(
     max_bytes: int = DEFAULT_MAX_HTTP_BYTES,
     resolve_dns: bool | None = None,
     allow_private: bool = False,
+    strip_sensitive: bool = False,
     **kwargs,
 ):
     """Send an HTTP(S) request with SSRF validation, DNS pinning, no redirects, and bounded body reads."""
@@ -754,6 +761,7 @@ def safe_http_request(
                 validated_url = validate_http_url(url)
                 tmp_session, adapter = _build_no_proxy_requests_session(
                     base_session=base_session,
+                    strip_sensitive=strip_sensitive,
                 )
             else:
                 effective_resolve_dns = True if resolve_dns is None else resolve_dns
@@ -767,10 +775,12 @@ def safe_http_request(
                         expected_host,
                         tuple(resolved_ips),
                         base_session=base_session,
+                        strip_sensitive=strip_sensitive,
                     )
                 else:
                     tmp_session, adapter = _build_no_proxy_requests_session(
                         base_session=base_session,
+                        strip_sensitive=strip_sensitive,
                     )
 
             real_kwargs = dict(common_kwargs)
@@ -1368,6 +1378,16 @@ def _is_reparse_or_symlink(path: Path) -> bool:
         try:
             if is_junction_fn():
                 return True
+        except OSError:
+            return True
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    if reparse_flag:
+        try:
+            attrs = getattr(os.lstat(path), "st_file_attributes", 0)
+            if attrs & reparse_flag:
+                return True
+        except FileNotFoundError:
+            return False
         except OSError:
             return True
     return False

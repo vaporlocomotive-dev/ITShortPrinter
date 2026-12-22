@@ -46,6 +46,7 @@ class PostBridge:
         session: Optional[requests.Session] = None,
         max_retries: int = 3,
     ) -> None:
+        self._owns_session = session is None
         if session is None:
             self._session = requests.Session()
             self._session.trust_env = False
@@ -56,6 +57,16 @@ class PostBridge:
             "Content-Type": "application/json",
         }
         self._max_retries = max_retries
+
+    def close(self) -> None:
+        if self._owns_session and self._session is not None:
+            _safe_close(self._session)
+
+    def __enter__(self) -> "PostBridge":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
     def _validate_api_origin(self, url: str) -> str:
         base_parsed = urlparse(self.API_BASE)
@@ -314,6 +325,7 @@ class PostBridge:
                         headers=merged_headers,
                         timeout=timeout,
                         max_bytes=max_bytes,
+                        strip_sensitive=not use_default_headers,
                         **kwargs,
                     )
                 else:

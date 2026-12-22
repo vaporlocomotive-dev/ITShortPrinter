@@ -567,12 +567,34 @@ def create_title_overlay_clip(text: str, font_path: str, duration: float):
     display_duration = title_overlay_display_duration(duration)
     fade_seconds = min(TITLE_OVERLAY_FADE_SECONDS, display_duration / 3)
     image = render_title_overlay_image(text, font_path)
-    clip = (
-        ImageClip(np.array(image))
-        .set_start(0)
-        .set_duration(display_duration)
-        .set_position(("center", 0))
-    )
-    if fade_seconds > 0:
-        clip = clip.crossfadein(fade_seconds).crossfadeout(fade_seconds)
-    return clip
+    base_clip = ImageClip(np.array(image))
+    clip = base_clip
+    try:
+        clip = (
+            base_clip
+            .set_start(0)
+            .set_duration(display_duration)
+            .set_position(("center", 0))
+        )
+        if fade_seconds > 0:
+            faded_in = clip.crossfadein(fade_seconds)
+            if faded_in is not clip:
+                prev_clip = clip
+                clip = faded_in
+                try:
+                    prev_clip.close()
+                except Exception:
+                    pass
+            clip = clip.crossfadeout(fade_seconds)
+        return clip
+    except Exception:
+        try:
+            clip.close()
+        except Exception:
+            pass
+        if base_clip is not clip:
+            try:
+                base_clip.close()
+            except Exception:
+                pass
+        raise

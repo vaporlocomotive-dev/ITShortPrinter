@@ -92,7 +92,7 @@ class PostBridgeIntegrationTests(unittest.TestCase):
             "account_ids": [12, 34],
             "auto_crosspost": False,
         }
-        client = post_bridge_cls_mock.return_value
+        client = post_bridge_cls_mock.return_value.__enter__.return_value
         client.upload_media.return_value = "media-123"
         client.create_post.return_value = {"id": "post-123", "warnings": []}
 
@@ -127,7 +127,7 @@ class PostBridgeIntegrationTests(unittest.TestCase):
             "account_ids": [12, 34],
             "auto_crosspost": True,
         }
-        client = post_bridge_cls_mock.return_value
+        client = post_bridge_cls_mock.return_value.__enter__.return_value
         client.upload_media.return_value = "media-123"
         client.create_post.return_value = {"id": "post-123", "warnings": []}
 

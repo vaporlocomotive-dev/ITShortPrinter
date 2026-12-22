@@ -585,7 +585,7 @@ class PostBridgeRound3Tests(unittest.TestCase):
                     "auto_crosspost": True,
                 },
             ), patch.object(pbi, "PostBridge") as pb_cls:
-                client = pb_cls.return_value
+                client = pb_cls.return_value.__enter__.return_value
                 client.upload_media.return_value = "m-99"
                 client.create_post.return_value = {"id": "p-99", "warnings": None}
                 ok = pbi.maybe_crosspost_youtube_short(
@@ -1128,6 +1128,9 @@ class PerformanceAndTwoHourJobRound3Tests(unittest.TestCase):
 class AfmTwitterOutreachRound3Tests(unittest.TestCase):
     def test_afm_validates_url_before_firefox_extracts_text_and_cleans_browsers(self) -> None:
         from classes import AFM
+        import utils
+
+        public_addr = [(utils.socket.AF_INET, utils.socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
 
         with tempfile.TemporaryDirectory() as profile_dir:
             with patch.object(AFM.webdriver, "Firefox") as ff_mock, patch.object(
@@ -1143,7 +1146,9 @@ class AfmTwitterOutreachRound3Tests(unittest.TestCase):
             # Post-launch scrape error must quit browser
             failing_browser = Mock()
             failing_browser.get.side_effect = RuntimeError("page load error")
-            with patch.object(AFM, "Service", return_value=object()), patch.object(
+            with patch.object(utils.socket, "getaddrinfo", return_value=public_addr), patch.object(
+                AFM, "Service", return_value=object()
+            ), patch.object(
                 AFM, "GeckoDriverManager"
             ) as gdm, patch.object(AFM.webdriver, "Firefox", return_value=failing_browser):
                 gdm.return_value.install.return_value = "gecko"
@@ -1161,7 +1166,9 @@ class AfmTwitterOutreachRound3Tests(unittest.TestCase):
                 SimpleNamespace(text="   "),
                 SimpleNamespace(text="Long battery\n"),
             ]
-            with patch.object(AFM, "Service", return_value=object()), patch.object(
+            with patch.object(utils.socket, "getaddrinfo", return_value=public_addr), patch.object(
+                AFM, "Service", return_value=object()
+            ), patch.object(
                 AFM, "GeckoDriverManager"
             ) as gdm, patch.object(AFM.webdriver, "Firefox", return_value=ok_browser):
                 gdm.return_value.install.return_value = "gecko"
@@ -1174,14 +1181,16 @@ class AfmTwitterOutreachRound3Tests(unittest.TestCase):
             afm.pitch = "Buy now!"
 
             fake_twitter = Mock()
-            fake_twitter.browser = Mock()
+            fake_twitter_browser = Mock()
+            fake_twitter.browser = fake_twitter_browser
             fake_twitter.post.side_effect = RuntimeError("post boom")
             with patch.object(AFM, "Twitter", return_value=fake_twitter):
                 with self.assertRaises(RuntimeError):
                     afm.share_pitch("twitter")
 
             ok_browser.quit.assert_called_once()
-            fake_twitter.browser.quit.assert_called_once()
+            fake_twitter_browser.quit.assert_called_once()
+            self.assertIsNone(fake_twitter.browser)
 
     def test_twitter_typed_clicked_flags_atomic_add_post_and_quit(self) -> None:
         from classes import Twitter as twitter_mod

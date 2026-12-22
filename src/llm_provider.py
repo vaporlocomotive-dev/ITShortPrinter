@@ -3,6 +3,7 @@ import os
 import re
 import shutil
 import subprocess
+from urllib.parse import urlparse
 
 try:
     import ollama
@@ -124,7 +125,7 @@ def _run_hermes_chat(prompt: str, model_name: str | None = None) -> str:
 
     completed = subprocess.run(
         command,
-        input=None,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         encoding="utf-8",
         errors="replace",
@@ -179,7 +180,19 @@ def _generate_text_with_gemini(prompt: str, model_name: str) -> str:
         requests = requests_module
 
     raw_base_url = get_nanobanana2_api_base_url()
-    base_url = validate_public_http_url(raw_base_url, resolve_dns=False).rstrip("/")
+    base_url = validate_public_http_url(raw_base_url, resolve_dns=False)
+    parsed_base = urlparse(base_url)
+    if (
+        parsed_base.scheme.lower() != "https"
+        or parsed_base.query
+        or parsed_base.fragment
+        or "?" in base_url
+        or "#" in base_url
+    ):
+        raise ValueError(
+            f"Gemini API base_url must use https without query or fragment: {raw_base_url!r}"
+        )
+    base_url = base_url.rstrip("/")
     normalized_model = _validate_gemini_model_name(model_name)
     endpoint = f"{base_url}/models/{normalized_model}:generateContent"
     payload = {

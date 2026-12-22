@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import json
-import re
 import sqlite3
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -13,7 +11,13 @@ from classes.YouTube import YouTube
 from classes.youtube_review import build_structure_quality_fields, extract_video_review_frame, review_archive_status
 from config import get_env_var, get_image_provider, get_nanobanana2_model, get_subtitle_max_chars, get_tts_provider
 from news.archive import init_archive, mark_shorts_status, parse_article_payload
-from news.duplicate_guard import atomic_write_json
+from news.duplicate_guard import (
+    active_history_items,
+    atomic_write_json,
+    duplicate_reason,
+    file_lock,
+    load_history,
+)
 from project_paths import project_root
 
 ROOT = project_root()
@@ -22,40 +26,23 @@ UPLOAD_HISTORY = ROOT / 'data' / 'upload_history.json'
 KST = timezone(timedelta(hours=9))
 RUN_TS = datetime.now(KST).strftime('%Y%m%d_%H%M%S')
 OUT_DIR = ROOT / '.mp' / f'yesterday_today_top5_{RUN_TS}'
-OUT_DIR.mkdir(parents=True, exist_ok=True)
 MANIFEST = OUT_DIR / 'manifest.json'
 RUN_INFO = OUT_DIR / 'run_info.json'
 
 
-def _norm(value: object) -> str:
-    return re.sub(r'\s+', ' ', str(value or '').strip().lower())
+def _upload_history_lock_path() -> Path:
+    return UPLOAD_HISTORY.with_suffix('.lock')
 
 
-def _load_upload_history() -> tuple[set[str], set[str]]:
+def _load_upload_history() -> list[dict]:
     if not UPLOAD_HISTORY.exists():
-        return set(), set()
+        return []
     try:
-        data = json.loads(UPLOAD_HISTORY.read_text(encoding='utf-8'))
+        with file_lock(_upload_history_lock_path()):
+            return active_history_items(load_history(UPLOAD_HISTORY))
     except Exception as exc:
         print(f'UPLOAD_HISTORY_READ_FAILED={type(exc).__name__}:{exc}', flush=True)
         raise RuntimeError(f'Upload history is unreadable: {UPLOAD_HISTORY}') from exc
-    if not isinstance(data, list):
-        return set(), set()
-    titles = {
-        _norm(item.get(field))
-        for item in data
-        if isinstance(item, dict)
-        for field in ('article_title', 'title')
-        if item.get(field)
-    }
-    urls = {
-        _norm(item.get(field))
-        for item in data
-        if isinstance(item, dict)
-        for field in ('article_url', 'url')
-        if item.get(field)
-    }
-    return titles, urls
 
 
 def _parse_dt(value: object) -> datetime | None:
@@ -70,13 +57,10 @@ def _parse_dt(value: object) -> datetime | None:
         return None
 
 
-def _row_to_article(row: sqlite3.Row, label_date: str, daily_rank: int, selection_basis: str) -> dict:
+def _payload_article(row) -> dict:
     article = parse_article_payload(row['payload_json'])
     article.update({
         'id': row['id'],
-        'archive_date': label_date,
-        'selection_label_date': label_date,
-        'selection_basis': selection_basis,
         'title': article.get('title') or row['title'],
         'url': article.get('url') or row['url'] or row['canonical_url'],
         'canonical_url': article.get('canonical_url') or row['canonical_url'] or row['url'],
@@ -84,6 +68,16 @@ def _row_to_article(row: sqlite3.Row, label_date: str, daily_rank: int, selectio
         'shorts_score': article.get('shorts_score') if article.get('shorts_score') is not None else row['shorts_score'],
         'topic_bucket': article.get('topic_bucket'),
         'audience_fit': article.get('audience_fit'),
+    })
+    return article
+
+
+def _row_to_article(row: sqlite3.Row, label_date: str, daily_rank: int, selection_basis: str) -> dict:
+    article = _payload_article(row)
+    article.update({
+        'archive_date': label_date,
+        'selection_label_date': label_date,
+        'selection_basis': selection_basis,
         'daily_rank_ungenerated': daily_rank,
     })
     return article
@@ -92,10 +86,12 @@ def _row_to_article(row: sqlite3.Row, label_date: str, daily_rank: int, selectio
 def select_articles(per_day: int = 5) -> list[dict]:
     now = datetime.now(timezone.utc).astimezone(KST)
     target_dates = [(now - timedelta(days=1)).date().isoformat(), now.date().isoformat()]
-    history_titles, history_urls = _load_upload_history()
+    history = _load_upload_history()
     selected: list[dict] = []
     selected_ids: set[str] = set()
     skipped_history = 0
+    history_reason_cache: dict[str, str | None] = {}
+    counted_skips: set[str] = set()
 
     init_archive(DB_PATH)
     con = sqlite3.connect(DB_PATH)
@@ -113,12 +109,15 @@ def select_articles(per_day: int = 5) -> list[dict]:
 
     def eligible(row: sqlite3.Row) -> bool:
         nonlocal skipped_history
-        if row['id'] in selected_ids:
+        row_id = row['id']
+        if row_id in selected_ids:
             return False
-        title_norm = _norm(row['title'])
-        url_norm = _norm(row['url'] or row['canonical_url'])
-        if (title_norm and title_norm in history_titles) or (url_norm and url_norm in history_urls):
-            skipped_history += 1
+        if row_id not in history_reason_cache:
+            history_reason_cache[row_id] = duplicate_reason(_payload_article(row), history)
+        if history_reason_cache[row_id]:
+            if row_id not in counted_skips:
+                counted_skips.add(row_id)
+                skipped_history += 1
             return False
         return True
 
@@ -158,6 +157,7 @@ def select_articles(per_day: int = 5) -> list[dict]:
 
     run_info['selected_count'] = len(selected)
     run_info['skipped_upload_history'] = skipped_history
+    RUN_INFO.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_json(RUN_INFO, run_info)
     print('RUN_INFO=', str(RUN_INFO), flush=True)
     print('TARGET_DATES_KST=', ','.join(target_dates), flush=True)
@@ -165,10 +165,7 @@ def select_articles(per_day: int = 5) -> list[dict]:
     return selected
 
 
-_current_generation: tuple[dict, int | None] | None = None
-
-
-def _main_impl() -> int:
+def main() -> int:
     print('YESTERDAY_TODAY_TOP5_GENERATION_START', flush=True)
     print('out_dir=', OUT_DIR, flush=True)
     print('image_provider=', get_image_provider(), flush=True)
@@ -187,129 +184,119 @@ def _main_impl() -> int:
             flush=True,
         )
 
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    MANIFEST.parent.mkdir(parents=True, exist_ok=True)
     manifest: list[dict] = []
     for idx, article in enumerate(selected, 1):
         label_date = article.get('selection_label_date') or 'unknown-date'
         daily_rank = article.get('daily_rank_ungenerated') or idx
         print(f'GENERATE_{idx}_START|date={label_date}|daily_rank={daily_rank}', flush=True)
-        global _current_generation
-        _current_generation = (article, daily_rank)
         mark_shorts_status(article, 'selected', rank=daily_rank)
-        yt = YouTube.for_local_generation(niche='Korean IT News', language='Korean')
-        path = yt.generate_video_from_news(TTS(), article)
-        abs_path = str(Path(path).resolve())
-        frame_path = OUT_DIR / f'frame_{label_date}_rank{daily_rank}.png'
-        subtitle_path = getattr(yt, 'subtitles_path', '')
-        review = extract_video_review_frame(
-            abs_path,
-            frame_path,
-            subtitle_path=subtitle_path,
-            title_overlay_expected=True,
-        )
-        script = getattr(yt, 'script', '')
-        images = list(getattr(yt, 'images', []))
-        structure = build_structure_quality_fields(
-            script=script,
-            images=images,
-            image_prompts=list(getattr(yt, 'image_prompts', [])),
-            duration=review['duration'],
-            metadata=getattr(yt, 'metadata', {}),
-            subtitle_path=subtitle_path,
-            validate_image_files=True,
-            subtitle_max_chars=get_subtitle_max_chars(),
-            placeholder_visuals_used=bool(getattr(yt, 'has_placeholder_visuals', False)),
-            placeholder_visual_reasons=list(getattr(yt, 'placeholder_visual_reasons', [])),
-        )
-        archive_status = review_archive_status(review, structure)
-        info = {
-            'batch_index': idx,
-            'selection_label_date': label_date,
-            'selection_basis': article.get('selection_basis'),
-            'daily_rank_ungenerated': daily_rank,
-            'score': article.get('shorts_score'),
-            'topic_bucket': article.get('topic_bucket'),
-            'audience_fit': article.get('audience_fit'),
-            'source': article.get('source_name'),
-            'article_title': article.get('title'),
-            'article_url': article.get('url'),
-            'article_id': article.get('id'),
-            'video_path': abs_path,
-            'metadata': getattr(yt, 'metadata', {}),
-            'script': script,
-            'images': images,
-            'bytes': Path(abs_path).stat().st_size,
-            'duration': review['duration'],
-            'size': review['size'],
-            'fps': review['fps'],
-            'review_file_size_bytes': review['review_file_size_bytes'],
-            'frame_path': review['frame_path'],
-            'review_frame_timestamp': review['review_frame_timestamp'],
-            'review_frame_paths': review['review_frame_paths'],
-            'review_frame_timestamps': review['review_frame_timestamps'],
-            'review_sheet_path': review['review_sheet_path'],
-            'review_sheet_frame_count': review['review_sheet_frame_count'],
-            'review_frame_brightness': review['review_frame_brightness'],
-            'review_frame_contrast': review['review_frame_contrast'],
-            'review_frame_brightness_values': review['review_frame_brightness_values'],
-            'review_frame_contrast_values': review['review_frame_contrast_values'],
-            'review_frame_center_brightness': review['review_frame_center_brightness'],
-            'review_frame_center_contrast': review['review_frame_center_contrast'],
-            'review_frame_center_brightness_values': review['review_frame_center_brightness_values'],
-            'review_frame_center_contrast_values': review['review_frame_center_contrast_values'],
-            'review_title_frame_count': review['review_title_frame_count'],
-            'review_frame_title_contrast': review['review_frame_title_contrast'],
-            'review_frame_title_dark_ratio': review['review_frame_title_dark_ratio'],
-            'review_frame_title_bright_ratio': review['review_frame_title_bright_ratio'],
-            'review_frame_title_contrast_values': review['review_frame_title_contrast_values'],
-            'review_frame_title_dark_ratio_values': review['review_frame_title_dark_ratio_values'],
-            'review_frame_title_bright_ratio_values': review['review_frame_title_bright_ratio_values'],
-            'review_subtitle_frame_count': review['review_subtitle_frame_count'],
-            'review_frame_caption_contrast': review['review_frame_caption_contrast'],
-            'review_frame_caption_dark_ratio': review['review_frame_caption_dark_ratio'],
-            'review_frame_caption_bright_ratio': review['review_frame_caption_bright_ratio'],
-            'review_frame_caption_contrast_values': review['review_frame_caption_contrast_values'],
-            'review_frame_caption_dark_ratio_values': review['review_frame_caption_dark_ratio_values'],
-            'review_frame_caption_bright_ratio_values': review['review_frame_caption_bright_ratio_values'],
-            'review_frame_motion_scores': review['review_frame_motion_scores'],
-            'review_frame_average_motion_score': review['review_frame_average_motion_score'],
-            'review_audio_peak': review['review_audio_peak'],
-            'review_audio_rms': review['review_audio_rms'],
-            'review_warnings': review['review_warnings'],
-            'review_quality_pass': review['review_quality_pass'],
-            **structure,
-            'overall_quality_pass': review['review_quality_pass'] and structure['structure_quality_pass'],
-            'review_archive_status': archive_status,
-            'review_used_temp_copy': review['used_temp_copy'],
-        }
-        mark_shorts_status(article, archive_status, rank=daily_rank, video_path=abs_path)
-        _current_generation = None
-        manifest.append(info)
-        atomic_write_json(MANIFEST, manifest)
-        print(
-            f"GENERATE_{idx}_DONE|date={label_date}|daily_rank={daily_rank}|path={abs_path}|"
-            f"duration={info['duration']}|bytes={info['bytes']}|review_status={archive_status}",
-            flush=True,
-        )
+        try:
+            yt = YouTube.for_local_generation(niche='Korean IT News', language='Korean')
+            path = yt.generate_video_from_news(TTS(), article)
+            abs_path = str(Path(path).resolve())
+            frame_path = OUT_DIR / f'frame_{label_date}_rank{daily_rank}.png'
+            subtitle_path = getattr(yt, 'subtitles_path', '')
+            review = extract_video_review_frame(
+                abs_path,
+                frame_path,
+                subtitle_path=subtitle_path,
+                title_overlay_expected=True,
+            )
+            script = getattr(yt, 'script', '')
+            images = list(getattr(yt, 'images', []))
+            structure = build_structure_quality_fields(
+                script=script,
+                images=images,
+                image_prompts=list(getattr(yt, 'image_prompts', [])),
+                duration=review['duration'],
+                metadata=getattr(yt, 'metadata', {}),
+                subtitle_path=subtitle_path,
+                validate_image_files=True,
+                subtitle_max_chars=get_subtitle_max_chars(),
+                placeholder_visuals_used=bool(getattr(yt, 'has_placeholder_visuals', False)),
+                placeholder_visual_reasons=list(getattr(yt, 'placeholder_visual_reasons', [])),
+            )
+            archive_status = review_archive_status(review, structure)
+            info = {
+                'batch_index': idx,
+                'selection_label_date': label_date,
+                'selection_basis': article.get('selection_basis'),
+                'daily_rank_ungenerated': daily_rank,
+                'score': article.get('shorts_score'),
+                'topic_bucket': article.get('topic_bucket'),
+                'audience_fit': article.get('audience_fit'),
+                'source': article.get('source_name'),
+                'article_title': article.get('title'),
+                'article_url': article.get('url'),
+                'article_id': article.get('id'),
+                'video_path': abs_path,
+                'metadata': getattr(yt, 'metadata', {}),
+                'script': script,
+                'images': images,
+                'bytes': Path(abs_path).stat().st_size,
+                'duration': review['duration'],
+                'size': review['size'],
+                'fps': review['fps'],
+                'review_file_size_bytes': review['review_file_size_bytes'],
+                'frame_path': review['frame_path'],
+                'review_frame_timestamp': review['review_frame_timestamp'],
+                'review_frame_paths': review['review_frame_paths'],
+                'review_frame_timestamps': review['review_frame_timestamps'],
+                'review_sheet_path': review['review_sheet_path'],
+                'review_sheet_frame_count': review['review_sheet_frame_count'],
+                'review_frame_brightness': review['review_frame_brightness'],
+                'review_frame_contrast': review['review_frame_contrast'],
+                'review_frame_brightness_values': review['review_frame_brightness_values'],
+                'review_frame_contrast_values': review['review_frame_contrast_values'],
+                'review_frame_center_brightness': review['review_frame_center_brightness'],
+                'review_frame_center_contrast': review['review_frame_center_contrast'],
+                'review_frame_center_brightness_values': review['review_frame_center_brightness_values'],
+                'review_frame_center_contrast_values': review['review_frame_center_contrast_values'],
+                'review_title_frame_count': review['review_title_frame_count'],
+                'review_frame_title_contrast': review['review_frame_title_contrast'],
+                'review_frame_title_dark_ratio': review['review_frame_title_dark_ratio'],
+                'review_frame_title_bright_ratio': review['review_frame_title_bright_ratio'],
+                'review_frame_title_contrast_values': review['review_frame_title_contrast_values'],
+                'review_frame_title_dark_ratio_values': review['review_frame_title_dark_ratio_values'],
+                'review_frame_title_bright_ratio_values': review['review_frame_title_bright_ratio_values'],
+                'review_subtitle_frame_count': review['review_subtitle_frame_count'],
+                'review_frame_caption_contrast': review['review_frame_caption_contrast'],
+                'review_frame_caption_dark_ratio': review['review_frame_caption_dark_ratio'],
+                'review_frame_caption_bright_ratio': review['review_frame_caption_bright_ratio'],
+                'review_frame_caption_contrast_values': review['review_frame_caption_contrast_values'],
+                'review_frame_caption_dark_ratio_values': review['review_frame_caption_dark_ratio_values'],
+                'review_frame_caption_bright_ratio_values': review['review_frame_caption_bright_ratio_values'],
+                'review_frame_motion_scores': review['review_frame_motion_scores'],
+                'review_frame_average_motion_score': review['review_frame_average_motion_score'],
+                'review_audio_peak': review['review_audio_peak'],
+                'review_audio_rms': review['review_audio_rms'],
+                'review_warnings': review['review_warnings'],
+                'review_quality_pass': review['review_quality_pass'],
+                **structure,
+                'overall_quality_pass': review['review_quality_pass'] and structure['structure_quality_pass'],
+                'review_archive_status': archive_status,
+                'review_used_temp_copy': review['used_temp_copy'],
+            }
+            mark_shorts_status(article, archive_status, rank=daily_rank, video_path=abs_path)
+            manifest.append(info)
+            atomic_write_json(MANIFEST, manifest)
+            print(
+                f"GENERATE_{idx}_DONE|date={label_date}|daily_rank={daily_rank}|path={abs_path}|"
+                f"duration={info['duration']}|bytes={info['bytes']}|review_status={archive_status}",
+                flush=True,
+            )
+        except Exception:
+            try:
+                mark_shorts_status(article, 'needs_review', rank=daily_rank)
+            except Exception:
+                pass
+            raise
+
     print('YESTERDAY_TODAY_TOP5_GENERATION_DONE', flush=True)
     print('MANIFEST=', str(MANIFEST), flush=True)
     return 0
-
-
-def main() -> int:
-    global _current_generation
-    _current_generation = None
-    try:
-        return _main_impl()
-    except Exception:
-        current = _current_generation
-        _current_generation = None
-        if current is not None:
-            article, rank = current
-            try:
-                mark_shorts_status(article, 'needs_review', rank=rank)
-            except Exception:
-                pass
-        raise
 
 
 if __name__ == '__main__':

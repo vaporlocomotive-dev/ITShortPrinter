@@ -5,6 +5,7 @@ import csv
 import time
 import glob
 import shlex
+import tempfile
 import zipfile
 import yagmail
 import requests
@@ -154,7 +155,16 @@ class Outreach:
             else "google-maps-scraper"
         )
         if isinstance(args, str):
-            arg_list = shlex.split(args)
+            if os.name == "nt":
+                raw_tokens = shlex.split(args, posix=False)
+                arg_list = [
+                    token[1:-1]
+                    if len(token) >= 2 and token[0] == token[-1] and token[0] in ('"', "'")
+                    else token
+                    for token in raw_tokens
+                ]
+            else:
+                arg_list = shlex.split(args)
         elif isinstance(args, (list, tuple)):
             arg_list = [str(arg) for arg in args]
         else:
@@ -187,26 +197,33 @@ class Outreach:
             rows = list(csv.reader(f))
             return rows[1:] if len(rows) > 1 else []
 
-    def set_email_for_website(self, index: int, website: str, output_file: str):
+    def set_email_for_website(
+        self, index: int, website: str, output_file: str, response=None
+    ):
         """Extracts an email address from a website and updates a CSV file with it.
 
-        This method sends a GET request to the specified website, searches for the
-        first email address in the HTML content, and appends it to the specified
-        row in a CSV file. If no email address is found, no changes are made to
-        the CSV file.
+        This method sends a GET request to the specified website (unless an already
+        fetched response is provided), searches for the first email address in the
+        HTML content, and appends it to the specified row in a CSV file atomically.
+        If no email address is found, no changes are made to the CSV file.
 
         Args:
             index (int): The row index in the CSV file where the email should be appended.
             website (str): The URL of the website to extract the email address from.
-            output_file (str): The path to the CSV file to update with the extracted email."""
+            output_file (str): The path to the CSV file to update with the extracted email.
+            response: Optional pre-fetched HTTP response to reuse instead of re-fetching."""
         # Extract and set an email for a website
         email = ""
 
-        r = safe_http_get(
-            website,
-            timeout=HTTP_TIMEOUT,
-            max_bytes=DEFAULT_MAX_HTTP_BYTES,
-            requester=requests.get,
+        r = (
+            response
+            if response is not None
+            else safe_http_get(
+                website,
+                timeout=HTTP_TIMEOUT,
+                max_bytes=DEFAULT_MAX_HTTP_BYTES,
+                requester=requests.get,
+            )
         )
         if r.status_code == 200:
             # Find all email addresses in the HTML string
@@ -221,9 +238,40 @@ class Outreach:
                 if 0 <= index < len(items):
                     items[index].append(email)
 
-            with open(output_file, "w", encoding="utf-8", newline="", errors="ignore") as csvfile:
-                csvwriter = csv.writer(csvfile)
-                csvwriter.writerows(items)
+            target_dir = os.path.dirname(os.path.abspath(output_file)) or "."
+            os.makedirs(target_dir, exist_ok=True)
+            tmp_path: str | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    newline="",
+                    errors="ignore",
+                    dir=target_dir,
+                    prefix=f".{os.path.basename(output_file)}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as tmp_file:
+                    tmp_path = tmp_file.name
+                    csvwriter = csv.writer(tmp_file)
+                    csvwriter.writerows(items)
+                    tmp_file.flush()
+                    os.fsync(tmp_file.fileno())
+                for attempt in range(5):
+                    try:
+                        os.replace(tmp_path, output_file)
+                        tmp_path = None
+                        break
+                    except PermissionError:
+                        if attempt == 4:
+                            raise
+                        time.sleep(0.05 * (attempt + 1))
+            finally:
+                if tmp_path is not None:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
 
         return email
 
@@ -317,7 +365,7 @@ class Outreach:
                         )
                         if test_r.status_code == 200:
                             extracted_email = self.set_email_for_website(
-                                index, website, output_path
+                                index, website, output_path, response=test_r
                             )
 
                             # Send emails using the existing SMTP connection

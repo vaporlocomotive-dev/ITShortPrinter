@@ -208,27 +208,26 @@ def maybe_crosspost_youtube_short(
     if not post_caption:
         post_caption = os.path.splitext(os.path.basename(video_path))[0]
 
-    client = PostBridge(config["api_key"])
-
     try:
-        account_ids = resolve_social_account_ids(
-            client=client,
-            configured_account_ids=configured_account_ids,
-            platforms=platforms,
-            interactive=interactive,
-            prompt_fn=prompt_fn,
-        )
-        if not account_ids:
-            warning("No Post Bridge accounts were resolved. Skipping cross-post.")
-            return None
+        with PostBridge(config["api_key"]) as client:
+            account_ids = resolve_social_account_ids(
+                client=client,
+                configured_account_ids=configured_account_ids,
+                platforms=platforms,
+                interactive=interactive,
+                prompt_fn=prompt_fn,
+            )
+            if not account_ids:
+                warning("No Post Bridge accounts were resolved. Skipping cross-post.")
+                return None
 
-        media_id = client.upload_media(video_path)
-        result = client.create_post(
-            caption=post_caption,
-            social_account_ids=account_ids,
-            media_ids=[media_id],
-            platform_configurations=build_platform_configurations(safe_title),
-        )
+            media_id = client.upload_media(video_path)
+            result = client.create_post(
+                caption=post_caption,
+                social_account_ids=account_ids,
+                media_ids=[media_id],
+                platform_configurations=build_platform_configurations(safe_title),
+            )
 
         success(f"Cross-posted via Post Bridge (post ID: {result.get('id', 'unknown')}).")
         for warning_message in (result.get("warnings") or []):

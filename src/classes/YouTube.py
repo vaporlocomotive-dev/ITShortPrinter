@@ -1412,8 +1412,10 @@ class YouTube:
         except Exception as exc:
             warning(f"YouTube upload failed: {exc}")
             if self.browser is not None:
+                browser = self.browser
+                self.browser = None
                 try:
-                    self.browser.quit()
+                    browser.quit()
                 except Exception:
                     pass
             return False

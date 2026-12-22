@@ -91,7 +91,7 @@ def prompt_numbered_option(options: list[str], prompt: str = "Select an option: 
 def prompt_upload_and_crosspost(youtube: YouTube) -> None:
     """Prompt for YouTube upload and optional Post Bridge cross-post."""
     upload_to_yt = question("Do you want to upload this video to YouTube? (Yes/No): ")
-    if upload_to_yt.lower() != "yes":
+    if upload_to_yt.strip().lower() != "yes":
         return
 
     upload_success = youtube.upload_video()
@@ -213,8 +213,8 @@ def main():
                     language=selected_account["language"],
                 )
 
+                rem_temp_files()
                 while True:
-                    rem_temp_files()
                     user_input = prompt_numbered_option(YOUTUBE_OPTIONS)
 
                     if user_input == 1:
@@ -458,6 +458,14 @@ def main():
 
                 if account is None:
                     error(f"Twitter account with UUID '{twitter_uuid}' not found.")
+                    return
+
+                try:
+                    affiliate_link = validate_public_http_url(
+                        affiliate_link, resolve_dns=True
+                    )
+                except ValueError as exc:
+                    error(f"Invalid affiliate link: {exc}")
                     return
 
                 add_product({

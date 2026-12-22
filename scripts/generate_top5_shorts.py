@@ -111,10 +111,7 @@ def select_candidates(
     return candidates
 
 
-_current_generation: tuple[dict, int | None] | None = None
-
-
-def _main_impl() -> int:
+def main() -> int:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     print('BATCH_TOP5_START', flush=True)
     print('image_provider=', get_image_provider(), flush=True)
@@ -158,126 +155,113 @@ def _main_impl() -> int:
         )
 
     manifest = []
-    global _current_generation
     for idx, article in enumerate(selected, 1):
         print(f'GENERATE_{idx}_START', flush=True)
-        _current_generation = (article, idx)
         mark_shorts_status(article, 'selected', rank=idx)
-        yt = YouTube.for_local_generation(niche='Korean IT News', language='Korean')
-        path = yt.generate_video_from_news(TTS(), article)
-        abs_path = str(Path(path).resolve())
-        frame_path = OUT_DIR / f'frame_rank{idx}.png'
-        subtitle_path = getattr(yt, 'subtitles_path', '')
-        review = extract_video_review_frame(
-            abs_path,
-            frame_path,
-            subtitle_path=subtitle_path,
-            title_overlay_expected=True,
-        )
-        script = getattr(yt, 'script', '')
-        images = list(getattr(yt, 'images', []))
-        structure = build_structure_quality_fields(
-            script=script,
-            images=images,
-            image_prompts=list(getattr(yt, 'image_prompts', [])),
-            duration=review['duration'],
-            metadata=getattr(yt, 'metadata', {}),
-            subtitle_path=subtitle_path,
-            validate_image_files=True,
-            subtitle_max_chars=get_subtitle_max_chars(),
-            placeholder_visuals_used=bool(getattr(yt, 'has_placeholder_visuals', False)),
-            placeholder_visual_reasons=list(getattr(yt, 'placeholder_visual_reasons', [])),
-        )
-        archive_status = review_archive_status(review, structure)
-        info = {
-            'rank': idx,
-            'score': article.get('shorts_score'),
-            'topic_bucket': article.get('topic_bucket'),
-            'audience_fit': article.get('audience_fit'),
-            'strategic_importance_score': article.get('strategic_importance_score'),
-            'shorts_angle': article.get('shorts_angle'),
-            'source': article.get('source_name'),
-            'article_title': article.get('title'),
-            'article_url': article.get('url'),
-            'article_id': article.get('id'),
-            'video_path': abs_path,
-            'metadata': getattr(yt, 'metadata', {}),
-            'script': script,
-            'images': images,
-            'bytes': Path(abs_path).stat().st_size,
-            'duration': review['duration'],
-            'size': review['size'],
-            'fps': review['fps'],
-            'review_file_size_bytes': review['review_file_size_bytes'],
-            'frame_path': review['frame_path'],
-            'review_frame_timestamp': review['review_frame_timestamp'],
-            'review_frame_paths': review['review_frame_paths'],
-            'review_frame_timestamps': review['review_frame_timestamps'],
-            'review_sheet_path': review['review_sheet_path'],
-            'review_sheet_frame_count': review['review_sheet_frame_count'],
-            'review_frame_brightness': review['review_frame_brightness'],
-            'review_frame_contrast': review['review_frame_contrast'],
-            'review_frame_brightness_values': review['review_frame_brightness_values'],
-            'review_frame_contrast_values': review['review_frame_contrast_values'],
-            'review_frame_center_brightness': review['review_frame_center_brightness'],
-            'review_frame_center_contrast': review['review_frame_center_contrast'],
-            'review_frame_center_brightness_values': review['review_frame_center_brightness_values'],
-            'review_frame_center_contrast_values': review['review_frame_center_contrast_values'],
-            'review_title_frame_count': review['review_title_frame_count'],
-            'review_frame_title_contrast': review['review_frame_title_contrast'],
-            'review_frame_title_dark_ratio': review['review_frame_title_dark_ratio'],
-            'review_frame_title_bright_ratio': review['review_frame_title_bright_ratio'],
-            'review_frame_title_contrast_values': review['review_frame_title_contrast_values'],
-            'review_frame_title_dark_ratio_values': review['review_frame_title_dark_ratio_values'],
-            'review_frame_title_bright_ratio_values': review['review_frame_title_bright_ratio_values'],
-            'review_subtitle_frame_count': review['review_subtitle_frame_count'],
-            'review_frame_caption_contrast': review['review_frame_caption_contrast'],
-            'review_frame_caption_dark_ratio': review['review_frame_caption_dark_ratio'],
-            'review_frame_caption_bright_ratio': review['review_frame_caption_bright_ratio'],
-            'review_frame_caption_contrast_values': review['review_frame_caption_contrast_values'],
-            'review_frame_caption_dark_ratio_values': review['review_frame_caption_dark_ratio_values'],
-            'review_frame_caption_bright_ratio_values': review['review_frame_caption_bright_ratio_values'],
-            'review_frame_motion_scores': review['review_frame_motion_scores'],
-            'review_frame_average_motion_score': review['review_frame_average_motion_score'],
-            'review_audio_peak': review['review_audio_peak'],
-            'review_audio_rms': review['review_audio_rms'],
-            'review_warnings': review['review_warnings'],
-            'review_quality_pass': review['review_quality_pass'],
-            **structure,
-            'overall_quality_pass': review['review_quality_pass'] and structure['structure_quality_pass'],
-            'review_archive_status': archive_status,
-            'review_used_temp_copy': review['used_temp_copy'],
-        }
-        mark_shorts_status(article, archive_status, rank=idx, video_path=abs_path)
-        _current_generation = None
-        manifest.append(info)
-        atomic_write_json(MANIFEST, manifest)
-        print(
-            f"GENERATE_{idx}_DONE|path={abs_path}|duration={info['duration']}|"
-            f"bytes={info['bytes']}|review_status={archive_status}",
-            flush=True,
-        )
+        try:
+            yt = YouTube.for_local_generation(niche='Korean IT News', language='Korean')
+            path = yt.generate_video_from_news(TTS(), article)
+            abs_path = str(Path(path).resolve())
+            frame_path = OUT_DIR / f'frame_rank{idx}.png'
+            subtitle_path = getattr(yt, 'subtitles_path', '')
+            review = extract_video_review_frame(
+                abs_path,
+                frame_path,
+                subtitle_path=subtitle_path,
+                title_overlay_expected=True,
+            )
+            script = getattr(yt, 'script', '')
+            images = list(getattr(yt, 'images', []))
+            structure = build_structure_quality_fields(
+                script=script,
+                images=images,
+                image_prompts=list(getattr(yt, 'image_prompts', [])),
+                duration=review['duration'],
+                metadata=getattr(yt, 'metadata', {}),
+                subtitle_path=subtitle_path,
+                validate_image_files=True,
+                subtitle_max_chars=get_subtitle_max_chars(),
+                placeholder_visuals_used=bool(getattr(yt, 'has_placeholder_visuals', False)),
+                placeholder_visual_reasons=list(getattr(yt, 'placeholder_visual_reasons', [])),
+            )
+            archive_status = review_archive_status(review, structure)
+            info = {
+                'rank': idx,
+                'score': article.get('shorts_score'),
+                'topic_bucket': article.get('topic_bucket'),
+                'audience_fit': article.get('audience_fit'),
+                'strategic_importance_score': article.get('strategic_importance_score'),
+                'shorts_angle': article.get('shorts_angle'),
+                'source': article.get('source_name'),
+                'article_title': article.get('title'),
+                'article_url': article.get('url'),
+                'article_id': article.get('id'),
+                'video_path': abs_path,
+                'metadata': getattr(yt, 'metadata', {}),
+                'script': script,
+                'images': images,
+                'bytes': Path(abs_path).stat().st_size,
+                'duration': review['duration'],
+                'size': review['size'],
+                'fps': review['fps'],
+                'review_file_size_bytes': review['review_file_size_bytes'],
+                'frame_path': review['frame_path'],
+                'review_frame_timestamp': review['review_frame_timestamp'],
+                'review_frame_paths': review['review_frame_paths'],
+                'review_frame_timestamps': review['review_frame_timestamps'],
+                'review_sheet_path': review['review_sheet_path'],
+                'review_sheet_frame_count': review['review_sheet_frame_count'],
+                'review_frame_brightness': review['review_frame_brightness'],
+                'review_frame_contrast': review['review_frame_contrast'],
+                'review_frame_brightness_values': review['review_frame_brightness_values'],
+                'review_frame_contrast_values': review['review_frame_contrast_values'],
+                'review_frame_center_brightness': review['review_frame_center_brightness'],
+                'review_frame_center_contrast': review['review_frame_center_contrast'],
+                'review_frame_center_brightness_values': review['review_frame_center_brightness_values'],
+                'review_frame_center_contrast_values': review['review_frame_center_contrast_values'],
+                'review_title_frame_count': review['review_title_frame_count'],
+                'review_frame_title_contrast': review['review_frame_title_contrast'],
+                'review_frame_title_dark_ratio': review['review_frame_title_dark_ratio'],
+                'review_frame_title_bright_ratio': review['review_frame_title_bright_ratio'],
+                'review_frame_title_contrast_values': review['review_frame_title_contrast_values'],
+                'review_frame_title_dark_ratio_values': review['review_frame_title_dark_ratio_values'],
+                'review_frame_title_bright_ratio_values': review['review_frame_title_bright_ratio_values'],
+                'review_subtitle_frame_count': review['review_subtitle_frame_count'],
+                'review_frame_caption_contrast': review['review_frame_caption_contrast'],
+                'review_frame_caption_dark_ratio': review['review_frame_caption_dark_ratio'],
+                'review_frame_caption_bright_ratio': review['review_frame_caption_bright_ratio'],
+                'review_frame_caption_contrast_values': review['review_frame_caption_contrast_values'],
+                'review_frame_caption_dark_ratio_values': review['review_frame_caption_dark_ratio_values'],
+                'review_frame_caption_bright_ratio_values': review['review_frame_caption_bright_ratio_values'],
+                'review_frame_motion_scores': review['review_frame_motion_scores'],
+                'review_frame_average_motion_score': review['review_frame_average_motion_score'],
+                'review_audio_peak': review['review_audio_peak'],
+                'review_audio_rms': review['review_audio_rms'],
+                'review_warnings': review['review_warnings'],
+                'review_quality_pass': review['review_quality_pass'],
+                **structure,
+                'overall_quality_pass': review['review_quality_pass'] and structure['structure_quality_pass'],
+                'review_archive_status': archive_status,
+                'review_used_temp_copy': review['used_temp_copy'],
+            }
+            mark_shorts_status(article, archive_status, rank=idx, video_path=abs_path)
+            manifest.append(info)
+            atomic_write_json(MANIFEST, manifest)
+            print(
+                f"GENERATE_{idx}_DONE|path={abs_path}|duration={info['duration']}|"
+                f"bytes={info['bytes']}|review_status={archive_status}",
+                flush=True,
+            )
+        except Exception:
+            try:
+                mark_shorts_status(article, 'needs_review', rank=idx)
+            except Exception:
+                pass
+            raise
 
     print('BATCH_TOP5_DONE', flush=True)
     print('MANIFEST=', str(MANIFEST), flush=True)
     return 0
-
-
-def main() -> int:
-    global _current_generation
-    _current_generation = None
-    try:
-        return _main_impl()
-    except Exception:
-        current = _current_generation
-        _current_generation = None
-        if current is not None:
-            article, rank = current
-            try:
-                mark_shorts_status(article, 'needs_review', rank=rank)
-            except Exception:
-                pass
-        raise
 
 
 if __name__ == '__main__':

@@ -1,3 +1,4 @@
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -38,7 +39,8 @@ class HermesTextProviderTests(unittest.TestCase):
         self.assertIn("--quiet", args)
         self.assertIn("--model", args)
         self.assertIn("gpt-5.6-sol", args)
-        self.assertEqual(run.call_args.kwargs["input"], None)
+        self.assertIs(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+        self.assertNotIn("input", run.call_args.kwargs)
         self.assertEqual(run.call_args.kwargs["encoding"], "utf-8")
 
     def test_hermes_cli_command_uses_configured_provider(self):

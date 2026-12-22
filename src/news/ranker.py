@@ -96,8 +96,11 @@ LAUNCH_TERMS = ["launch", "launches", "launched", "unveil", "unveils", "unveiled
 PRICE_AVAILABILITY_TERMS = ["availability", "available", "price", "prices", "deal", "deals", "discount", "sale", "price cut", "가격", "판매", "할인"]
 SOFTWARE_UPDATE_TERMS = ["software update", "firmware", "app", "apps", "ios", "ipados", "watchos", "macos", "android update", "one ui", "hyperos", "업데이트", "앱"]
 RUMOR_TERMS = [
-    "rumor", "leak", "leaked", "suggests", "claim", "may", "alleged", "possible",
-    "expected", "reportedly", "could", "might", "forecast",
+    "rumor", "rumors", "rumored", "leak", "leaks", "leaked",
+    "suggest", "suggests", "suggested", "claim", "claims", "claimed",
+    "may", "allege", "alleges", "alleged", "possible",
+    "expect", "expects", "expected", "reportedly", "could", "might",
+    "forecast", "forecasts", "forecasted",
     "루머", "유출", "가능성", "예상", "전망", "관측", "추정", "미확인",
 ]
 RESEARCH_TERMS = ["research", "study", "prototype", "concept", "begins", "early", "연구", "개념"]
@@ -298,6 +301,16 @@ def _term_pattern(term_lower: str) -> re.Pattern[str] | None:
             stripped = term_lower.strip()
             if stripped in _EXACT_ASCII_TERMS or (len(stripped) < 3 and stripped != "pc"):
                 right = r"(?![a-z])"
+            elif (
+                len(stripped) >= 4
+                and stripped.endswith("y")
+                and "a" <= stripped[-2] <= "z"
+                and stripped[-2] not in "aeiou"
+                and stripped not in _EXACT_ASCII_TERMS
+            ):
+                return re.compile(
+                    f"{left}{re.escape(term_lower[:-1])}(?:y|ies)(?![a-z])"
+                )
             else:
                 right = r"(?:e?s)?(?![a-z])"
         else:
@@ -308,9 +321,9 @@ def _term_pattern(term_lower: str) -> re.Pattern[str] | None:
 
 
 _CALENDAR_MAY_RE = re.compile(
-    r"\bMay\s+\d{1,2}(?:st|nd|rd|th)?\b"
-    r"|\bMay\s+20\d{2}\b"
-    r"|\b\d{1,2}\s+May\b"
+    r"\bMay\s*\d{1,2}(?:st|nd|rd|th)?\b"
+    r"|\bMay\s*20\d{2}\b"
+    r"|\b\d{1,2}\s*May\b"
     r"|(?i:\b(?:in|on|by|from|until|since|early|mid|late|this|next|last))\s+May\b"
 )
 _CONTEXT_HARD_EXCLUSION_RE = re.compile(
@@ -345,7 +358,7 @@ def is_speculative(article_or_text: dict | str, *, allow_structured_confirmation
     english_terms = [term for term in RUMOR_TERMS if term.isascii()]
     korean_terms = [term for term in RUMOR_TERMS if not term.isascii()]
     wording_is_speculative = bool(
-        re.search(rf"(?<![a-z0-9])(?:{'|'.join(map(re.escape, english_terms))})(?![a-z0-9])", text)
+        _contains_any(text, english_terms)
         or _contains_any(text, korean_terms)
     )
     if not wording_is_speculative:

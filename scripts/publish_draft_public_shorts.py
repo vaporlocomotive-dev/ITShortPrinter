@@ -2,14 +2,18 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from pathlib import Path
 
 import _bootstrap  # noqa: F401
+from selenium.webdriver.common.by import By
+
 from classes.YouTube import YouTube
 from config import get_youtube_channel_config
 from news.duplicate_guard import atomic_write_json
 from project_paths import project_root, youtube_firefox_profile
+from youtube_studio import PUBLIC_PUBLISH_LABELS
 from youtube_studio import capture_video_url
 from youtube_studio import clean_title
 from youtube_studio import click_publish_or_done
@@ -58,10 +62,9 @@ def load_reviewed_draft_titles(manifest_path: Path) -> set[str]:
         if not _is_reviewed_manifest_item(item):
             continue
         metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
-        for raw_title in (metadata.get("title"), item.get("article_title"), item.get("title")):
-            cleaned = clean_title(str(raw_title or ""))
-            if cleaned and not is_hex_uuid_title(cleaned):
-                approved_titles.add(cleaned)
+        cleaned = clean_title(str(metadata.get("title") or ""))
+        if cleaned and not is_hex_uuid_title(cleaned):
+            approved_titles.add(cleaned)
 
     if not approved_titles:
         raise RuntimeError(
@@ -88,11 +91,42 @@ def validate_draft_for_public_publish(title: str, approved_titles: set[str]) -> 
     return cleaned
 
 
-def main() -> int:
-    SCREEN_DIR.mkdir(parents=True, exist_ok=True)
+def read_opened_draft_title(driver) -> str | None:
+    """Best-effort read of the opened Studio edit dialog title textbox."""
+    selectors = (
+        (By.CSS_SELECTOR, "ytcp-video-title #textbox, ytcp-video-title [contenteditable='true']"),
+        (By.ID, "textbox"),
+    )
+    for by, selector in selectors:
+        try:
+            elements = driver.find_elements(by, selector)
+        except Exception:
+            continue
+        if not elements:
+            continue
+        element = elements[0]
+        raw_text = getattr(element, "text", "")
+        text = re.sub(r"\s+", " ", raw_text).strip() if isinstance(raw_text, str) else ""
+        if not text:
+            try:
+                script_text = driver.execute_script(
+                    "return (arguments[0].innerText || arguments[0].textContent || '').trim();",
+                    element,
+                )
+            except Exception:
+                script_text = ""
+            if isinstance(script_text, str):
+                text = re.sub(r"\s+", " ", script_text).strip()
+        if text:
+            return text
+    return None
 
+
+def main() -> int:
     if os.environ.get("ALLOW_PUBLIC_UPLOAD", "").strip().lower() not in {"1", "true", "yes"}:
         raise SystemExit("Refusing to publish drafts publicly without ALLOW_PUBLIC_UPLOAD=1")
+
+    SCREEN_DIR.mkdir(parents=True, exist_ok=True)
 
     manifest_path = Path(
         os.environ.get("PUBLISH_REVIEWED_MANIFEST", str(REVIEWED_MANIFEST))
@@ -125,6 +159,13 @@ def main() -> int:
             validated_title = validate_draft_for_public_publish(title, approved_titles)
             print(f"PUBLISH_{idx}_OPENED|title={validated_title}", flush=True)
             time.sleep(8)
+            opened_title = read_opened_draft_title(d)
+            if opened_title is not None:
+                opened_validated = validate_draft_for_public_publish(opened_title, approved_titles)
+                if opened_validated != validated_title:
+                    raise RuntimeError(
+                        f"Opened draft title mismatch: row={validated_title!r}, dialog={opened_validated!r}"
+                    )
             if not go_to_visibility_step(d, VISIBILITY, max_steps=5):
                 raise RuntimeError("Could not reach visibility step")
 
@@ -137,20 +178,29 @@ def main() -> int:
             screenshot = str(SCREEN_DIR / f"before_public_save_{idx}.png")
             d.save_screenshot(screenshot)
             time.sleep(1)
-            if not click_publish_or_done(d, "PUBLISH", retry_delay=1, attempts=1):
+            if not click_publish_or_done(
+                d,
+                "PUBLISH",
+                retry_delay=1,
+                attempts=1,
+                allowed_labels=PUBLIC_PUBLISH_LABELS,
+            ):
                 raise RuntimeError("Could not click Publish/Save/Done")
 
             time.sleep(10)
+            published_url = capture_video_url(d) or url
+            if not published_url:
+                raise RuntimeError("Could not verify published public video URL")
             result = {
                 "sequence": idx,
                 "title": validated_title,
-                "url": url,
+                "url": published_url,
                 "visibility": VISIBILITY,
                 "screenshot": screenshot,
             }
             results.append(result)
             atomic_write_json(RESULTS, results)
-            print(f"PUBLISH_{idx}_SAVED|url={url}", flush=True)
+            print(f"PUBLISH_{idx}_SAVED|url={published_url}", flush=True)
             d.get(f"{channel_url}/videos/short")
             time.sleep(12)
 
