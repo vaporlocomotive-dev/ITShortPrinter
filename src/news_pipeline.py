@@ -1129,8 +1129,11 @@ class NewsPipeline:
             "대표이사",
         )
 
-        for keyword in self.config["priority_keywords"]:
-            if keyword.lower() in full_text:
+        for keyword in self.config.get("priority_keywords", []):
+            if not isinstance(keyword, str):
+                continue
+            cleaned_keyword = keyword.strip().lower()
+            if cleaned_keyword and cleaned_keyword in full_text:
                 score += 3
 
         if any(token in full_text for token in launch_tokens):

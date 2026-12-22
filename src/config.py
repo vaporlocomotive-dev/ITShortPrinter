@@ -142,6 +142,27 @@ def get_email_credentials() -> dict:
     """
     return get_config_value("email", {})
 
+def _coerce_bool_config(value, default: bool) -> bool:
+    """Parse explicit config booleans without treating strings like "false" as True."""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            return default
+        return value != 0
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if not normalized:
+            return default
+        if normalized in {"1", "true", "yes", "y", "on"}:
+            return True
+        if normalized in {"0", "false", "no", "n", "off"}:
+            return False
+    return default
+
+
 def get_verbose() -> bool:
     """
     Gets the verbose flag from the config file.
@@ -149,7 +170,7 @@ def get_verbose() -> bool:
     Returns:
         verbose (bool): The verbose flag
     """
-    return bool(load_config().get("verbose", False))
+    return _coerce_bool_config(load_config().get("verbose", False), False)
 
 def get_firefox_profile_path() -> str:
     """
@@ -167,7 +188,7 @@ def get_headless() -> bool:
     Returns:
         headless (bool): The headless flag
     """
-    return bool(get_config_value("headless", False))
+    return _coerce_bool_config(get_config_value("headless", False), False)
 
 def get_ollama_base_url() -> str:
     """
@@ -251,7 +272,7 @@ def get_script_review_enabled() -> bool:
     if env_value:
         return env_value not in ("0", "false", "no", "off")
 
-    return bool(get_config_value("script_review_enabled", True))
+    return _coerce_bool_config(get_config_value("script_review_enabled", True), True)
 
 
 def get_script_review_model() -> str:
@@ -421,7 +442,7 @@ def get_is_for_kids() -> bool:
     Returns:
         is_for_kids (bool): The is for kids flag
     """
-    return bool(get_config_value("is_for_kids", False))
+    return _coerce_bool_config(get_config_value("is_for_kids", False), False)
 
 def get_google_maps_scraper_zip_url() -> str:
     """
@@ -718,16 +739,19 @@ def get_news_pipeline_config() -> dict:
     if not isinstance(raw_weights, dict):
         raw_weights = {}
     scoring_weights = defaults["scoring_weights"].copy()
-    for key in scoring_weights:
-        raw_val = raw_weights.get(key, scoring_weights[key])
-        if isinstance(raw_val, bool):
+    for key, default_weight in defaults["scoring_weights"].items():
+        raw_value = raw_weights.get(key, default_weight)
+        if isinstance(raw_value, bool):
             continue
         try:
-            parsed = float(raw_val)
+            parsed_weight = float(raw_value)
         except (TypeError, ValueError):
             continue
-        if math.isfinite(parsed):
-            scoring_weights[key] = parsed
+        if not math.isfinite(parsed_weight):
+            continue
+        scoring_weights[key] = min(1.0, max(0.0, parsed_weight))
+    if sum(scoring_weights.values()) <= 0:
+        scoring_weights = defaults["scoring_weights"].copy()
 
     def read_int(key: str) -> int:
         raw_val = raw_config.get(key, defaults[key])
@@ -744,17 +768,27 @@ def get_news_pipeline_config() -> dict:
     )
     if not isinstance(raw_priority_keywords, list):
         raw_priority_keywords = defaults["priority_keywords"].copy()
+    priority_keywords = []
+    for keyword in raw_priority_keywords:
+        if not isinstance(keyword, str):
+            continue
+        cleaned_keyword = keyword.strip()
+        if cleaned_keyword and cleaned_keyword not in priority_keywords:
+            priority_keywords.append(cleaned_keyword)
 
     return {
-        "enabled": bool(raw_config.get("enabled", defaults["enabled"])),
+        "enabled": _coerce_bool_config(
+            raw_config.get("enabled", defaults["enabled"]), defaults["enabled"]
+        ),
         "max_article_age_hours": read_int("max_article_age_hours"),
         "max_candidates_per_source": read_int("max_candidates_per_source"),
         "max_selected_articles": read_int("max_selected_articles"),
-        "use_llm_scoring": bool(
-            raw_config.get("use_llm_scoring", defaults["use_llm_scoring"])
+        "use_llm_scoring": _coerce_bool_config(
+            raw_config.get("use_llm_scoring", defaults["use_llm_scoring"]),
+            defaults["use_llm_scoring"],
         ),
         "sources": sources,
-        "priority_keywords": raw_priority_keywords,
+        "priority_keywords": priority_keywords,
         "scoring_weights": scoring_weights,
     }
 
@@ -872,11 +906,14 @@ def get_post_bridge_config() -> dict:
         api_key = get_env_var("POST_BRIDGE_API_KEY", "").strip()
 
     return {
-        "enabled": bool(raw_config.get("enabled", defaults["enabled"])),
+        "enabled": _coerce_bool_config(
+            raw_config.get("enabled", defaults["enabled"]), defaults["enabled"]
+        ),
         "api_key": api_key,
         "platforms": normalized_platforms,
         "account_ids": normalized_account_ids,
-        "auto_crosspost": bool(
-            raw_config.get("auto_crosspost", defaults["auto_crosspost"])
+        "auto_crosspost": _coerce_bool_config(
+            raw_config.get("auto_crosspost", defaults["auto_crosspost"]),
+            defaults["auto_crosspost"],
         ),
     }
