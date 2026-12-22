@@ -506,6 +506,23 @@ def select_next_article(limit: int, topic: str = "") -> Any:
     raise RuntimeError(f"No unused Shorts-friendly article candidates found{topic_suffix}")
 
 
+def _unlink_lock_file(path: Path) -> bool:
+    """Best-effort lock removal with short retries for Windows file locks."""
+    for attempt in range(8):
+        try:
+            path.unlink()
+            return True
+        except FileNotFoundError:
+            return True
+        except PermissionError:
+            if attempt == 7:
+                return False
+            time.sleep(0.01 * (attempt + 1))
+        except OSError:
+            return False
+    return False
+
+
 def acquire_lock(lock_ttl_minutes: int) -> bool:
     global _LOCK_OWNER_TOKEN
     JOB_DIR.mkdir(parents=True, exist_ok=True)
@@ -542,20 +559,28 @@ def acquire_lock(lock_ttl_minutes: int) -> bool:
                         continue
                 elif LOCK_FILE.stat().st_mtime_ns != stale_mtime_ns:
                     continue
-                LOCK_FILE.unlink()
             except FileNotFoundError:
                 pass
             except Exception:
                 print(f"LOCK_STALE_UNLINK_SKIPPED|reason=owner_check_failed|path={LOCK_FILE}", flush=True)
                 return False
+            if not _unlink_lock_file(LOCK_FILE):
+                print(f"LOCK_STALE_UNLINK_SKIPPED|reason=permission_denied|path={LOCK_FILE}", flush=True)
+                return False
             continue
-        with os.fdopen(fd, "w", encoding="utf-8") as lock_file:
-            json.dump(
-                {"pid": os.getpid(), "started_at": _now(), "owner_token": owner_token},
-                lock_file,
-                ensure_ascii=False,
-                indent=2,
-            )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as lock_file:
+                json.dump(
+                    {"pid": os.getpid(), "started_at": _now(), "owner_token": owner_token},
+                    lock_file,
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                lock_file.flush()
+                os.fsync(lock_file.fileno())
+        except Exception:
+            _unlink_lock_file(LOCK_FILE)
+            raise
         _LOCK_OWNER_TOKEN = owner_token
         return True
     print(f"LOCK_ACTIVE|reason=contention|path={LOCK_FILE}", flush=True)
@@ -580,9 +605,8 @@ def release_lock() -> None:
         _LOCK_OWNER_TOKEN = None
         return
     try:
-        LOCK_FILE.unlink()
-    except FileNotFoundError:
-        pass
+        if not _unlink_lock_file(LOCK_FILE):
+            print(f"LOCK_RELEASE_SKIPPED|reason=permission_denied|path={LOCK_FILE}", flush=True)
     finally:
         _LOCK_OWNER_TOKEN = None
 
