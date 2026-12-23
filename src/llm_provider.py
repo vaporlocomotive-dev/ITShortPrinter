@@ -118,9 +118,13 @@ def _run_hermes_chat(prompt: str, model_name: str | None = None) -> str:
     command = [hermes_cmd, "chat", "-q", prompt, "--quiet"]
     model = _normalize_hermes_model(model_name)
     if model:
+        if model.startswith("-"):
+            raise ValueError(f"Invalid Hermes model name: {model!r}")
         command.extend(["--model", model])
     provider = get_hermes_provider()
     if provider:
+        if str(provider).strip().startswith("-"):
+            raise ValueError(f"Invalid Hermes provider name: {provider!r}")
         command.extend(["--provider", provider])
 
     completed = subprocess.run(
@@ -217,7 +221,10 @@ def _generate_text_with_gemini(prompt: str, model_name: str) -> str:
             f"Refusing redirect response ({status_code}) from Gemini API"
         )
     response.raise_for_status()
-    body = response.json()
+    try:
+        body = response.json()
+    except ValueError as exc:
+        raise RuntimeError(f"Gemini returned invalid JSON payload: {exc}") from exc
     if not isinstance(body, dict):
         raise RuntimeError(f"Gemini returned an unexpected JSON payload: {body!r}")
 

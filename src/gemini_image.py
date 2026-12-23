@@ -91,6 +91,9 @@ def generate_gemini_image_bytes(
     timeout: int = 300,
 ) -> bytes | None:
     """Call Gemini image generation and return raw image bytes, or None if no image is returned."""
+    if not api_key or not str(api_key).strip():
+        raise ValueError("Gemini image API key is required.")
+
     global requests
     if requests is None:
         import requests as requests_module
@@ -126,4 +129,8 @@ def generate_gemini_image_bytes(
             f"Refusing redirect response ({status_code}) from Gemini image API"
         )
     response.raise_for_status()
-    return extract_gemini_image_bytes(response.json())
+    try:
+        body = response.json()
+    except ValueError as exc:
+        raise RuntimeError(f"Gemini image API returned invalid JSON payload: {exc}") from exc
+    return extract_gemini_image_bytes(body)

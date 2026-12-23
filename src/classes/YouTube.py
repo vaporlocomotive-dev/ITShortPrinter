@@ -527,7 +527,7 @@ class YouTube:
 
         return completion
 
-    def generate_metadata(self) -> dict:
+    def generate_metadata(self, _attempt: int = 1, _max_attempts: int = 3) -> dict:
         """
         Generates Video metadata for the to-be-uploaded YouTube Short (Title, Description).
 
@@ -544,9 +544,13 @@ class YouTube:
         ))
 
         if len(title) > 110:
+            if _attempt >= _max_attempts:
+                raise RuntimeError(
+                    f"Generated Title exceeded 110 characters after {_max_attempts} attempts."
+                )
             if get_verbose():
-                warning("Generated Title is too long. Retrying...")
-            return self.generate_metadata()
+                warning(f"Generated Title is too long (attempt {_attempt}/{_max_attempts}). Retrying...")
+            return self.generate_metadata(_attempt=_attempt + 1, _max_attempts=_max_attempts)
 
         description = self._clean_generated_korean_text(self.generate_response(
             f"다음 쇼츠 대본을 바탕으로 유튜브 영상 설명을 반드시 한국어로만 작성해. 제품명과 브랜드명은 뉴스 이해에 필요한 경우만 최소한으로 유지해. 구독 유도는 허용하지만 저장 유도는 하지 마. 공식 광고처럼 보이는 과장 표현, 마크다운 굵게 표시, 목록 기호, 영어 섹션 제목은 쓰지 말고 자연스러운 한국어 설명문만 반환해. 대본: {self.script}"
@@ -833,6 +837,7 @@ class YouTube:
             path_to_wav (str): Path to generated audio (WAV Format).
         """
         path = os.path.join(ROOT_DIR, ".mp", str(uuid4()) + ".wav")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
 
         # Keep common punctuation so TTS keeps natural pauses and numeric context,
         # without mutating self.script so subtitles keep +, /, $, ₩, €, &, ·, etc.
@@ -1168,9 +1173,9 @@ class YouTube:
             *(f"LPT{i}" for i in range(1, 10)),
         }
         first_part, *rest_parts = base_stem.split(".", 1)
-        if first_part.upper() in reserved_names:
+        if first_part.rstrip(" ").upper() in reserved_names:
             suffix_part = f".{rest_parts[0]}" if rest_parts else ""
-            base_stem = f"{first_part}_{suffix_part}"[:47].rstrip(" .") or "video"
+            base_stem = f"{first_part.rstrip(' ')}_{suffix_part}"[:47].rstrip(" .") or "video"
         stem = f"{base_stem}_{uuid4().hex[:8]}"
         return f"{stem}.mp4"
 
@@ -1312,9 +1317,13 @@ class YouTube:
             channel_id (str): The Channel ID.
         """
         driver = self.browser
+        if driver is None:
+            raise RuntimeError("YouTube browser is not initialized for get_channel_id().")
         driver.get("https://studio.youtube.com")
         time.sleep(2)
-        channel_id = driver.current_url.split("/")[-1]
+        current_url = str(getattr(driver, "current_url", "") or "")
+        match = re.search(r"/channel/([^/?#]+)", current_url)
+        channel_id = match.group(1) if match else current_url.rstrip("/").split("?")[0].split("/")[-1]
         self.channel_id = channel_id
 
         return channel_id
@@ -1398,15 +1407,18 @@ class YouTube:
             if get_verbose():
                 success(f" => Uploaded Video: {url}")
 
-            # Add video to cache
-            self.add_video(
-                {
-                    "title": uploaded["title"],
-                    "description": uploaded["description"],
-                    "url": url,
-                    "date": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                }
-            )
+            # Add video to cache (do not report live upload as failed if cache write fails)
+            try:
+                self.add_video(
+                    {
+                        "title": uploaded["title"],
+                        "description": uploaded["description"],
+                        "url": url,
+                        "date": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    }
+                )
+            except Exception as cache_exc:
+                warning(f"Video uploaded ({url}) but failed to update local cache: {cache_exc}")
 
             return True
         except Exception as exc:

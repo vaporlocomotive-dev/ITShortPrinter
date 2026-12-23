@@ -21,6 +21,11 @@ DEFAULT_OUTPUT = PROJECT_ROOT / "data" / "youtube_weekly_feedback.json"
 
 
 def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
     parser = argparse.ArgumentParser(description="Build bounded weekly YouTube topic feedback weights.")
     parser.add_argument("--input", type=Path, default=DEFAULT_INPUT, help="48-hour snapshot JSON path.")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT, help="Feedback JSON output path.")
@@ -28,7 +33,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--now", help="UTC ISO timestamp override for fixture/testing runs.")
     args = parser.parse_args(argv)
 
-    snapshots = load_json(args.input, [])
+    try:
+        snapshots = load_json(args.input, [], strict=True)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        parser.error(f"Failed to read input snapshots {args.input}: {exc}")
     if not isinstance(snapshots, list):
         parser.error("input must be a JSON array")
     if args.now:

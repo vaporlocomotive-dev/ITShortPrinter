@@ -279,14 +279,19 @@ def parse_srt_timestamp(timestamp: str) -> float:
         seconds, millis = rest.split(".", 1)
     else:
         seconds, millis = rest, "0"
-    if not millis.isdigit():
+    if not (
+        hours.isascii() and hours.isdigit()
+        and minutes.isascii() and minutes.isdigit()
+        and seconds.isascii() and seconds.isdigit()
+        and millis.isascii() and millis.isdigit()
+    ):
         raise ValueError(f"Invalid SRT timestamp: {timestamp!r}")
     hours_i = int(hours)
     minutes_i = int(minutes)
     seconds_i = int(seconds)
     millis_padded = (millis + "000")[:3]
     millis_i = int(millis_padded)
-    if hours_i < 0 or minutes_i < 0 or seconds_i < 0 or millis_i < 0:
+    if hours_i < 0 or minutes_i < 0 or minutes_i >= 60 or seconds_i < 0 or seconds_i >= 60 or millis_i < 0:
         raise ValueError(f"Invalid SRT timestamp: {timestamp!r}")
     return hours_i * 3600 + minutes_i * 60 + seconds_i + millis_i / 1000.0
 
@@ -480,13 +485,27 @@ def create_subtitle_clips(srt_path: str, font_path: str) -> list:
                 .set_position(("center", 1280))
             )
             if fade_seconds > 0:
+                faded_in = None
                 try:
-                    clip = clip.crossfadein(fade_seconds).crossfadeout(fade_seconds)
+                    faded_in = clip.crossfadein(fade_seconds)
+                    if faded_in is not clip:
+                        prev_clip = clip
+                        clip = faded_in
+                        try:
+                            prev_clip.close()
+                        except Exception:
+                            pass
+                    clip = clip.crossfadeout(fade_seconds)
                 except Exception:
                     try:
                         clip.close()
                     except Exception:
                         pass
+                    if faded_in is not None and faded_in is not clip:
+                        try:
+                            faded_in.close()
+                        except Exception:
+                            pass
                     raise
             clips.append(clip)
     except Exception:

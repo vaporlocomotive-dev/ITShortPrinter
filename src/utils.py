@@ -1010,12 +1010,21 @@ class _PinnedUrllibHTTPHandler(urllib.request.HTTPHandler):
                     source_address=self.source_address,
                 )
                 try:
-                    self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                except OSError as exc:
-                    if exc.errno != errno.ENOPROTOOPT:
-                        raise
-                if self._tunnel_host:
-                    self._tunnel()
+                    try:
+                        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except OSError as exc:
+                        if exc.errno != errno.ENOPROTOOPT:
+                            raise
+                    if self._tunnel_host:
+                        self._tunnel()
+                except BaseException:
+                    sock = self.sock
+                    self.sock = None
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+                    raise
 
         return self.do_open(_PinnedHTTPConnection, req)
 
@@ -1046,19 +1055,28 @@ class _PinnedUrllibHTTPSHandler(urllib.request.HTTPSHandler):
                     source_address=self.source_address,
                 )
                 try:
-                    self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                except OSError as exc:
-                    if exc.errno != errno.ENOPROTOOPT:
-                        raise
-                if self._tunnel_host:
-                    self._tunnel()
-                    server_hostname = self._tunnel_host
-                else:
-                    server_hostname = self.host
-                self.sock = self._context.wrap_socket(
-                    self.sock,
-                    server_hostname=server_hostname,
-                )
+                    try:
+                        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except OSError as exc:
+                        if exc.errno != errno.ENOPROTOOPT:
+                            raise
+                    if self._tunnel_host:
+                        self._tunnel()
+                        server_hostname = self._tunnel_host
+                    else:
+                        server_hostname = self.host
+                    self.sock = self._context.wrap_socket(
+                        self.sock,
+                        server_hostname=server_hostname,
+                    )
+                except BaseException:
+                    sock = self.sock
+                    self.sock = None
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+                    raise
 
         return self.do_open(_PinnedHTTPSConnection, req, context=self._context)
 
@@ -1443,23 +1461,26 @@ def fetch_songs() -> None:
         info(f" => Fetching songs...")
 
         files_dir = os.path.join(ROOT_DIR, "Songs")
-        if not os.path.exists(files_dir):
-            os.mkdir(files_dir)
-            if get_verbose():
-                info(f" => Created directory: {files_dir}")
-        else:
+        files_dir_path = Path(files_dir)
+        if files_dir_path.exists() or files_dir_path.is_symlink():
+            if _is_reparse_or_symlink(files_dir_path) or not files_dir_path.is_dir():
+                raise ValueError(f"Refusing unsafe Songs directory: {files_dir}")
             existing_audio_files = _list_song_files(files_dir)
             if len(existing_audio_files) > 0:
                 return
+        else:
+            os.mkdir(files_dir)
+            if get_verbose():
+                info(f" => Created directory: {files_dir}")
 
         configured_url = get_zip_url().strip()
         download_urls = [configured_url] if configured_url else []
         download_urls.extend(DEFAULT_SONG_ARCHIVE_URLS)
 
-        archive_path = os.path.join(files_dir, "songs.zip")
         downloaded = False
 
         for download_url in download_urls:
+            archive_path: str | None = None
             try:
                 import requests
 
@@ -1471,8 +1492,14 @@ def fetch_songs() -> None:
                 )
                 response.raise_for_status()
 
-                with open(archive_path, "wb") as file:
-                    file.write(response.content)
+                with tempfile.NamedTemporaryFile(
+                    dir=files_dir,
+                    prefix=".songs.",
+                    suffix=".zip",
+                    delete=False,
+                ) as tmp_file:
+                    archive_path = tmp_file.name
+                    tmp_file.write(response.content)
 
                 with zipfile.ZipFile(archive_path, "r") as zf:
                     extracted = safe_extract_zip(
@@ -1490,17 +1517,16 @@ def fetch_songs() -> None:
             except Exception as err:
                 warning(f"Failed to fetch songs from {download_url}: {err}")
             finally:
-                if os.path.exists(archive_path):
-                    os.remove(archive_path)
+                if archive_path and os.path.exists(archive_path):
+                    try:
+                        os.remove(archive_path)
+                    except OSError:
+                        pass
 
         if not downloaded:
             raise RuntimeError(
                 "Could not download a valid songs archive from any configured URL"
             )
-
-        # Remove the zip file
-        if os.path.exists(archive_path):
-            os.remove(archive_path)
 
         success(" => Downloaded Songs to ../Songs.")
 

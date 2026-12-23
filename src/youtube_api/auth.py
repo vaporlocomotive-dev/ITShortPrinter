@@ -125,6 +125,8 @@ def save_credentials(creds: Credentials) -> None:
             raise
         with handle:
             handle.write(creds.to_json())
+            handle.flush()
+            os.fsync(handle.fileno())
         try:
             os.chmod(temp_path, 0o600)
         except OSError:
@@ -145,7 +147,12 @@ def save_credentials(creds: Credentials) -> None:
         raise
 
 
-def get_credentials(scopes: Iterable[str] | None = None, interactive: bool = False) -> Credentials:
+def get_credentials(
+    scopes: Iterable[str] | None = None,
+    interactive: bool = False,
+    *,
+    persist: bool = True,
+) -> Credentials:
     """Load/refresh OAuth credentials. If interactive=True, run the first-time OAuth flow."""
     _require_google_api_dependencies()
     requested_scopes = list(scopes) if scopes is not None else list(DEFAULT_SCOPES)
@@ -192,7 +199,13 @@ def get_credentials(scopes: Iterable[str] | None = None, interactive: bool = Fal
         open_browser=False,
         prompt="consent",
     )
-    save_credentials(creds)
+    if not _has_requested_scopes(creds, requested_scopes):
+        raise RuntimeError(
+            "Authorized YouTube OAuth token is missing required scopes. "
+            "Grant all requested permissions and rerun scripts/setup_youtube_oauth.py."
+        )
+    if persist:
+        save_credentials(creds)
     return creds
 
 

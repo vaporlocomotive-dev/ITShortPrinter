@@ -93,6 +93,13 @@ def analytics_date_window(published_at: datetime | str, target_hours: float = 48
     return published.date().isoformat(), target.date().isoformat()
 
 
+def _first_present(mapping: dict[str, Any], *keys: str) -> Any:
+    for key in keys:
+        if key in mapping and mapping[key] is not None:
+            return mapping[key]
+    return None
+
+
 def merge_48h_snapshots(
     existing: Iterable[dict[str, Any]],
     videos: Iterable[dict[str, Any]],
@@ -145,14 +152,14 @@ def merge_48h_snapshots(
             "topic_bucket": str(video.get("topic_bucket") or "general_it"),
             "status": "captured" if analytics_available else "analytics_pending",
             "trainable": bool(analytics_available and eligibility_hours <= age_hours <= maximum_age_hours),
-            "views": int(_number(video.get("views", video.get("viewCount")))),
-            "likes": int(_number(video.get("likes", video.get("likeCount")))),
-            "comments": int(_number(video.get("comments", video.get("commentCount")))),
+            "views": int(_number(_first_present(video, "views", "viewCount"))),
+            "likes": int(_number(_first_present(video, "likes", "likeCount"))),
+            "comments": int(_number(_first_present(video, "comments", "commentCount"))),
             "average_view_percentage": _number(
-                analytics.get("average_view_percentage", analytics.get("averageViewPercentage"))
+                _first_present(analytics, "average_view_percentage", "averageViewPercentage")
             ),
             "average_view_duration_seconds": _number(
-                analytics.get("average_view_duration_seconds", analytics.get("averageViewDuration"))
+                _first_present(analytics, "average_view_duration_seconds", "averageViewDuration")
             ),
         }
         if old_index is None:
@@ -225,12 +232,14 @@ def build_weekly_feedback(
     }
 
 
-def load_json(path: Path, default: Any) -> Any:
+def load_json(path: Path, default: Any, *, strict: bool = False) -> Any:
     if not path.exists():
         return default
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        if strict:
+            raise
         return default
 
 
@@ -240,7 +249,10 @@ def write_json_atomic(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{os.getpid()}.{uuid4().hex[:8]}.tmp")
     try:
-        temporary.write_text(encoded, encoding="utf-8")
+        with open(temporary, "w", encoding="utf-8") as handle:
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
         for attempt in range(5):
             try:
                 os.replace(temporary, path)

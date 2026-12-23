@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import time
@@ -24,7 +25,7 @@ ISO_DURATION_RE = re.compile(
 
 
 def parse_video_id(value: str | None) -> str | None:
-    if not value:
+    if not isinstance(value, str) or not value:
         return None
     value = value.strip()
     if re.fullmatch(r"[A-Za-z0-9_-]{6,}", value):
@@ -49,17 +50,27 @@ def parse_iso8601_duration_seconds(duration: str | None) -> int:
 
 
 def to_int(value: Any, default: int = 0) -> int:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
+    if isinstance(value, bool):
         return default
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(numeric):
+        return default
+    return int(numeric)
 
 
 def to_float(value: Any, default: float = 0.0) -> float:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
+    if isinstance(value, bool):
         return default
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(numeric):
+        return default
+    return numeric
 
 
 def load_upload_history(path: Path = UPLOAD_HISTORY_PATH) -> list[dict[str, Any]]:
@@ -194,7 +205,7 @@ def query_daily_analytics(analytics, start_date: date, end_date: date) -> list[d
 
 _WORD_BOUNDARY_PATTERNS = {
     token: re.compile(rf"(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])")
-    for token in ("ai", "api", "sdk", "cpu", "gpu", "hbm", "pc")
+    for token in ("ai", "api", "sdk", "cpu", "gpu", "hbm", "pc", "intel", "fold", "loop", "watch")
 }
 
 
@@ -355,7 +366,10 @@ def _write_text_atomic(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = path.with_name(f".{path.name}.{os.getpid()}.{uuid4().hex[:8]}.tmp")
     try:
-        temp_path.write_text(content, encoding="utf-8")
+        with open(temp_path, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
         for attempt in range(8):
             try:
                 os.replace(temp_path, path)

@@ -149,18 +149,31 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-videos", type=int, default=50, help="Bounded recent-video API limit (1-50).")
     args = parser.parse_args(argv)
 
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
     if args.now:
         now = _parse_utc(args.now)
         if now is None:
             parser.error("--now must be a valid ISO-8601 timestamp")
     else:
         now = datetime.now(timezone.utc)
-    existing = load_json(args.output, [])
+    try:
+        existing = load_json(args.output, [], strict=True)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        parser.error(f"Failed to read existing output state {args.output}: {exc}")
     if not isinstance(existing, list):
-        existing = []
+        parser.error(f"Existing output state must be a JSON array: {args.output}")
 
     if args.fixture:
-        fixture = load_json(args.fixture, {})
+        if not args.fixture.exists():
+            parser.error(f"Fixture file not found: {args.fixture}")
+        try:
+            fixture = load_json(args.fixture, {}, strict=True)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            parser.error(f"Failed to read fixture {args.fixture}: {exc}")
         if not isinstance(fixture, dict):
             parser.error("fixture must be a JSON object")
         videos = fixture.get("videos", [])
