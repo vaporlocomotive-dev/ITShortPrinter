@@ -12,27 +12,34 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from config import get_youtube_channel_config  # noqa: E402
-from youtube_api.auth import DEFAULT_SCOPES, get_credentials, token_status, youtube_analytics_service, youtube_data_service  # noqa: E402
+from youtube_api.auth import READONLY_SCOPES, get_credentials, token_status, youtube_analytics_service, youtube_data_service  # noqa: E402
 
 
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
     print(json.dumps({"oauth_status": token_status()}, ensure_ascii=False, indent=2))
-    creds = get_credentials(scopes=DEFAULT_SCOPES, interactive=False)
+    creds = get_credentials(scopes=READONLY_SCOPES, interactive=False)
 
     youtube = youtube_data_service(creds)
     channels = youtube.channels().list(part="id,snippet,statistics,contentDetails", mine=True).execute()
-    items = channels.get("items", [])
+    raw_items = channels.get("items", []) if isinstance(channels, dict) else []
+    items = [item for item in raw_items if isinstance(item, dict)] if isinstance(raw_items, list) else []
     compact_channels = []
     for item in items:
+        snippet = item.get("snippet") if isinstance(item.get("snippet"), dict) else {}
+        content_details = item.get("contentDetails") if isinstance(item.get("contentDetails"), dict) else {}
+        related = content_details.get("relatedPlaylists") if isinstance(content_details.get("relatedPlaylists"), dict) else {}
         compact_channels.append(
             {
                 "id": item.get("id"),
-                "title": item.get("snippet", {}).get("title"),
-                "customUrl": item.get("snippet", {}).get("customUrl"),
-                "statistics": item.get("statistics", {}),
-                "uploads_playlist": item.get("contentDetails", {})
-                .get("relatedPlaylists", {})
-                .get("uploads"),
+                "title": snippet.get("title"),
+                "customUrl": snippet.get("customUrl"),
+                "statistics": item.get("statistics", {}) if isinstance(item.get("statistics"), dict) else {},
+                "uploads_playlist": related.get("uploads"),
             }
         )
     print(json.dumps({"channels": compact_channels}, ensure_ascii=False, indent=2))
@@ -53,9 +60,9 @@ def main() -> int:
     analytics = youtube_analytics_service(creds)
     # Minimal Analytics smoke query: last 7 complete days is handled by YouTube if data exists.
     # Keep metrics low and non-monetary for read-only validation.
-    from datetime import date, timedelta
+    from datetime import datetime, timedelta, timezone
 
-    end_date = date.today() - timedelta(days=1)
+    end_date = datetime.now(timezone.utc).date() - timedelta(days=1)
     start_date = end_date - timedelta(days=6)
     report = analytics.reports().query(
         ids="channel==MINE",

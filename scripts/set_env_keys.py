@@ -13,9 +13,16 @@ ROOT = Path(__file__).resolve().parents[1]
 ENV_PATH = ROOT / ".env"
 
 
+def validate_env_key(name: str) -> str:
+    cleaned = str(name or "").strip()
+    if not cleaned or any(ch in cleaned for ch in ("=", "\r", "\n", "\x00")):
+        raise ValueError(f"Invalid environment variable name: {name!r}")
+    return cleaned
+
+
 def validate_secret_value(name: str, value: str) -> str:
-    if "\r" in value or "\n" in value:
-        raise ValueError(f"{name} must not contain newline or carriage return characters.")
+    if "\r" in value or "\n" in value or "\x00" in value:
+        raise ValueError(f"{name} must not contain newline, carriage return, or NUL characters.")
     return value.strip()
 
 
@@ -34,11 +41,11 @@ def merge_env_content(
     defaults: dict[str, str] | None = None,
 ) -> str:
     validated_updates = {
-        key: validate_secret_value(key, value)
+        validate_env_key(key): validate_secret_value(key, value)
         for key, value in updates.items()
     }
     validated_defaults = {
-        key: validate_secret_value(key, value)
+        validate_env_key(key): validate_secret_value(key, value)
         for key, value in (defaults or {}).items()
     }
 
@@ -93,6 +100,8 @@ def write_env_atomic(env_path: Path, content: str) -> None:
             raise
         with handle:
             handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
         try:
             os.chmod(temp_path, 0o600)
         except OSError:

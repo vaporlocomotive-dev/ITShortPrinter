@@ -807,7 +807,8 @@ def safe_http_request(
     else:
         validated_url = validate_public_http_url(
             url,
-            resolve_dns=(False if resolve_dns is None else resolve_dns),
+            resolve_dns=(True if resolve_dns is None else resolve_dns),
+            allow_unresolved=True,
         )
 
     if requester is not None:

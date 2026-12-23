@@ -98,14 +98,26 @@ def get_provider_cache_path(provider: str) -> str:
 
     raise ValueError(f"Unsupported provider '{provider}'. Expected 'twitter' or 'youtube'.")
 
-def _read_json_dict(path: str) -> dict:
-    """Read a JSON object cache file, returning an empty dict on corrupt/non-dict data."""
+def _read_json_dict(path: str, *, strict: bool = False) -> dict:
+    """Read a JSON object cache file.
+
+    When ``strict=True``, return ``{}`` only if the file does not exist and
+    propagate read/parse/type errors so mutators never wipe existing state.
+    """
+    if not os.path.exists(path):
+        return {}
     try:
         with open(path, 'r', encoding='utf-8') as file:
             parsed = json.load(file)
-    except (OSError, json.JSONDecodeError, ValueError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        if strict:
+            raise
         return {}
-    return parsed if isinstance(parsed, dict) else {}
+    if not isinstance(parsed, dict):
+        if strict:
+            raise ValueError(f"Cache file must contain a JSON object: {path}")
+        return {}
+    return parsed
 
 
 def get_accounts(provider: str) -> List[dict]:
@@ -143,15 +155,15 @@ def add_account(provider: str, account: dict) -> None:
         None
     """
     cache_path = get_provider_cache_path(provider)
-
-    # Get the current accounts
-    accounts = get_accounts(provider)
-
-    # Add the new account
+    os.makedirs(get_cache_path(), exist_ok=True)
+    parsed = _read_json_dict(cache_path, strict=True)
+    raw_accounts = parsed.get('accounts', [])
+    if not isinstance(raw_accounts, list):
+        raise ValueError(f"Cache accounts field must be a list: {cache_path}")
+    accounts = [item for item in raw_accounts if isinstance(item, dict)]
     accounts.append(account)
-
-    # Write the new accounts to the cache
-    _write_json_atomic(cache_path, {"accounts": accounts})
+    parsed['accounts'] = accounts
+    _write_json_atomic(cache_path, parsed)
 
 def remove_account(provider: str, account_id: str) -> None:
     """
@@ -164,20 +176,18 @@ def remove_account(provider: str, account_id: str) -> None:
     Returns:
         None
     """
-    # Get the current accounts
-    accounts = get_accounts(provider)
-
-    # Remove the account
-    accounts = [
-        account
-        for account in accounts
-        if not (isinstance(account, dict) and account.get('id') == account_id)
-    ]
-
-    # Write the new accounts to the cache
     cache_path = get_provider_cache_path(provider)
-
-    _write_json_atomic(cache_path, {"accounts": accounts})
+    os.makedirs(get_cache_path(), exist_ok=True)
+    parsed = _read_json_dict(cache_path, strict=True)
+    raw_accounts = parsed.get('accounts', [])
+    if not isinstance(raw_accounts, list):
+        raise ValueError(f"Cache accounts field must be a list: {cache_path}")
+    parsed['accounts'] = [
+        account
+        for account in raw_accounts
+        if isinstance(account, dict) and account.get('id') != account_id
+    ]
+    _write_json_atomic(cache_path, parsed)
 
 def get_products() -> List[dict]:
     """
@@ -207,14 +217,16 @@ def add_product(product: dict) -> None:
     Returns:
         None
     """
-    # Get the current products
-    products = get_products()
-
-    # Add the new product
+    cache_path = get_afm_cache_path()
+    os.makedirs(get_cache_path(), exist_ok=True)
+    parsed = _read_json_dict(cache_path, strict=True)
+    raw_products = parsed.get("products", [])
+    if not isinstance(raw_products, list):
+        raise ValueError(f"Cache products field must be a list: {cache_path}")
+    products = [item for item in raw_products if isinstance(item, dict)]
     products.append(product)
-
-    # Write the new products to the cache
-    _write_json_atomic(get_afm_cache_path(), {"products": products})
+    parsed["products"] = products
+    _write_json_atomic(cache_path, parsed)
     
 def get_results_cache_path() -> str:
     """
@@ -275,7 +287,7 @@ def mark_news_processed(url: str) -> None:
 
     _ensure_news_cache()
 
-    parsed = _read_json_dict(get_news_cache_path())
+    parsed = _read_json_dict(get_news_cache_path(), strict=True)
 
     raw_urls = parsed.get("processed_urls", [])
     if not isinstance(raw_urls, list):
@@ -302,7 +314,7 @@ def save_latest_news_candidates(candidates: List[dict]) -> None:
     """
     _ensure_news_cache()
 
-    parsed = _read_json_dict(get_news_cache_path())
+    parsed = _read_json_dict(get_news_cache_path(), strict=True)
 
     parsed["latest_candidates"] = candidates
 

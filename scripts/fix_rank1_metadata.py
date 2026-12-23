@@ -120,18 +120,23 @@ def main(argv: list[str] | None = None) -> int:
     print("FIX_TITLE=", title, flush=True)
 
     channel_config = get_youtube_channel_config()
-    if not channel_config["id"] and not channel_config["name"]:
+    expected_channel_id = (
+        os.environ.get("EXPECTED_YOUTUBE_CHANNEL_ID", "").strip()
+        or str(channel_config.get("id") or "").strip()
+    )
+    expected_channel_name = str(channel_config.get("name") or "").strip()
+    if not expected_channel_id and not expected_channel_name:
         raise RuntimeError(
-            "YOUTUBE_CHANNEL_ID or YOUTUBE_CHANNEL_NAME is required before editing Studio metadata"
+            "YOUTUBE_CHANNEL_ID, EXPECTED_YOUTUBE_CHANNEL_ID, or YOUTUBE_CHANNEL_NAME is required before editing Studio metadata"
         )
 
-    y = YouTube(channel_config["slug"], channel_config["name"], PROFILE, "Korean IT News", "Korean")
+    y = YouTube(channel_config["slug"], expected_channel_name, PROFILE, "Korean IT News", "Korean")
     d = y.browser
     try:
         d.set_page_load_timeout(180)
-        d.get(studio_channel_url(channel_config["id"]))
+        d.get(studio_channel_url(expected_channel_id))
         time.sleep(8)
-        verify_expected_studio_channel(d, channel_config["id"], channel_config["name"])
+        verify_expected_studio_channel(d, expected_channel_id, expected_channel_name)
 
         d.get(f"https://studio.youtube.com/video/{video_id}/edit")
         WebDriverWait(d, 180).until(lambda drv: len(drv.find_elements(By.ID, "textbox")) >= 2)
@@ -153,6 +158,7 @@ def main(argv: list[str] | None = None) -> int:
         }
         atomic_write_json(out_path, result)
     finally:
+        y.browser = None
         try:
             d.quit()
         except Exception:
