@@ -229,15 +229,29 @@ if installed:
     if selected is None:
         selected = installed[0]
 
+    normalized_ollama_model = ollama_model.lower()
+    if normalized_ollama_model.startswith("models/"):
+        normalized_ollama_model = normalized_ollama_model[len("models/"):]
     if not ollama_model or (
-        not ollama_model.lower().startswith("gemini")
+        not normalized_ollama_model.startswith("gemini")
         and ollama_model not in installed
     ):
         cfg["ollama_model"] = selected
 
-with open(cfg_path, "w", encoding="utf-8") as f:
-    json.dump(cfg, f, indent=2)
-    f.write("\n")
+tmp_cfg_path = f"{cfg_path}.{os.getpid()}.tmp"
+try:
+    with open(tmp_cfg_path, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_cfg_path, cfg_path)
+except Exception:
+    try:
+        os.unlink(tmp_cfg_path)
+    except OSError:
+        pass
+    raise
 
 print(f"[setup] Updated {cfg_path}")
 print(f"[setup] text_provider={cfg.get('text_provider')} model={cfg.get('ollama_model')}")

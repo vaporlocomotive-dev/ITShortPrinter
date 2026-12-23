@@ -24,6 +24,7 @@ from news.ranker import is_channel_scope_excluded
 from status import info
 from status import warning
 from utils import DEFAULT_MAX_HTTP_BYTES
+from utils import _safe_close
 from utils import safe_http_get
 
 
@@ -246,10 +247,21 @@ class NewsPipeline:
         session: Optional[requests.Session] = None,
         config: Optional[dict] = None,
     ) -> None:
+        self._owns_session = session is None
         self.session = session or requests.Session()
         self.session.headers.update({"User-Agent": self.USER_AGENT})
         self.config = config or get_news_pipeline_config()
         self.processed_urls = set(get_processed_news_urls())
+
+    def close(self) -> None:
+        if self._owns_session and self.session is not None:
+            _safe_close(self.session)
+
+    def __enter__(self) -> "NewsPipeline":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
     def collect_ranked_articles(self) -> list[NewsArticle]:
         articles = []
@@ -292,13 +304,26 @@ class NewsPipeline:
             "",
             str(xml_text or ""),
         ).lstrip("\ufeff \t\r\n")
-        parts = re.split(r"(<!\[CDATA\[.*?\]\]>)", cleaned, flags=re.DOTALL)
         entity_re = re.compile(
             r"&(?!amp;|lt;|gt;|apos;|quot;|#[0-9]+;|#x[0-9a-fA-F]+;)"
         )
-        for index in range(0, len(parts), 2):
-            parts[index] = entity_re.sub("&amp;", parts[index])
-        return "".join(parts)
+        out: list[str] = []
+        pos = 0
+        length = len(cleaned)
+        while pos < length:
+            cdata_start = cleaned.find("<![CDATA[", pos)
+            if cdata_start == -1:
+                out.append(entity_re.sub("&amp;", cleaned[pos:]))
+                break
+            cdata_end = cleaned.find("]]>", cdata_start + 9)
+            if cdata_end == -1:
+                out.append(entity_re.sub("&amp;", cleaned[pos:]))
+                break
+            if cdata_start > pos:
+                out.append(entity_re.sub("&amp;", cleaned[pos:cdata_start]))
+            out.append(cleaned[cdata_start : cdata_end + 3])
+            pos = cdata_end + 3
+        return "".join(out)
 
     @staticmethod
     def _atom_entry_link(item: ElementTree.Element) -> str:
@@ -390,10 +415,14 @@ class NewsPipeline:
         allowed_domains: set[str],
     ) -> list[str]:
         response = self._get(rss_url, timeout=20)
-        response.raise_for_status()
-        base_url = self._resolved_response_url(response, rss_url)
+        try:
+            response.raise_for_status()
+            base_url = self._resolved_response_url(response, rss_url)
+            xml_text = response.text
+        finally:
+            _safe_close(response)
 
-        root = ElementTree.fromstring(self._escape_unsupported_xml_entities(response.text))
+        root = ElementTree.fromstring(self._escape_unsupported_xml_entities(xml_text))
         urls = []
         items = root.findall(".//item")
         if not items:
@@ -415,12 +444,19 @@ class NewsPipeline:
         allowed_domains: set[str],
     ) -> list[str]:
         response = self._get(homepage_url, timeout=20)
-        response.raise_for_status()
-        base_url = self._resolved_response_url(response, homepage_url)
+        try:
+            response.raise_for_status()
+            base_url = self._resolved_response_url(response, homepage_url)
+            page_text = response.text
+        finally:
+            _safe_close(response)
 
         urls = []
-        for href in self._extract_anchor_hrefs(response.text):
-            absolute_url = urljoin(base_url, href.strip())
+        for href in self._extract_anchor_hrefs(page_text):
+            try:
+                absolute_url = urljoin(base_url, href.strip())
+            except ValueError:
+                continue
             if not self._is_valid_candidate_url(source, absolute_url, allowed_domains):
                 continue
             urls.append(absolute_url)
@@ -433,7 +469,10 @@ class NewsPipeline:
         candidate_url: str,
         allowed_domains: set[str],
     ) -> bool:
-        parsed = urlparse(candidate_url)
+        try:
+            parsed = urlparse(candidate_url)
+        except ValueError:
+            return False
         if parsed.scheme not in {"http", "https"}:
             return False
         netloc = parsed.netloc.lower()
@@ -530,9 +569,12 @@ class NewsPipeline:
 
     def _fetch_article(self, source: str, url: str) -> Optional[NewsArticle]:
         response = self._get(url, timeout=20)
-        response.raise_for_status()
-        document = response.text
-        base_url = self._resolved_response_url(response, url)
+        try:
+            response.raise_for_status()
+            document = response.text
+            base_url = self._resolved_response_url(response, url)
+        finally:
+            _safe_close(response)
         allowed_domains = self.SOURCE_CONFIG.get(source, {}).get("allowed_domains") or set()
         if allowed_domains and source != "google_news_technology":
             parsed_final = urlparse(base_url)
