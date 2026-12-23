@@ -15,6 +15,8 @@ from news_pipeline import NewsPipeline
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
     pipeline = NewsPipeline()
     articles = pipeline.collect_ranked_articles()

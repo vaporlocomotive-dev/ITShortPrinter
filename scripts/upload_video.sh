@@ -6,15 +6,24 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-# Check which interpreter to use (python)
-if command -v python3 >/dev/null 2>&1; then
+# Check which interpreter to use (prefer repo venv if present)
+if [[ -x "$ROOT_DIR/venv/bin/python" ]]; then
+  PYTHON="$ROOT_DIR/venv/bin/python"
+elif [[ -x "$ROOT_DIR/.venv/bin/python" ]]; then
+  PYTHON="$ROOT_DIR/.venv/bin/python"
+elif command -v python3 >/dev/null 2>&1; then
   PYTHON="python3"
 else
   PYTHON="python"
 fi
 
-# Read .mp/youtube.json file, loop through accounts array, get each id and print every id
-youtube_ids="$("$PYTHON" -c "import json; print('\n'.join([str(account['id']) for account in json.load(open('.mp/youtube.json', encoding='utf-8'))['accounts']]))")"
+if [[ ! -f ".mp/youtube.json" ]]; then
+  echo "No YouTube accounts file found at .mp/youtube.json" >&2
+  exit 1
+fi
+
+# Read .mp/youtube.json safely, skipping malformed entries
+youtube_ids="$("$PYTHON" -c "import json; data = json.load(open('.mp/youtube.json', encoding='utf-8')); accounts = data.get('accounts', []) if isinstance(data, dict) else []; print('\n'.join(str(a['id']) for a in accounts if isinstance(a, dict) and a.get('id')))")"
 
 echo "What account do you want to upload the video to?"
 

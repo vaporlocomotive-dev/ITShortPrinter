@@ -96,9 +96,10 @@ def prompt_upload_and_crosspost(youtube: YouTube) -> None:
 
     upload_success = youtube.upload_video()
     if upload_success:
+        metadata = youtube.metadata if isinstance(getattr(youtube, "metadata", None), dict) else {}
         maybe_crosspost_youtube_short(
             video_path=youtube.video_path,
-            title=youtube.metadata.get("title", ""),
+            title=metadata.get("title", ""),
             interactive=True,
         )
     else:
@@ -140,7 +141,7 @@ def main():
             warning("No accounts found in cache. Create one now?")
             user_input = question("Yes/No: ")
 
-            if user_input.lower() == "yes":
+            if user_input.strip().lower() == "yes":
                 generated_uuid = str(uuid4())
 
                 success(f" => Generated ID: {generated_uuid}")
@@ -166,7 +167,12 @@ def main():
             table.field_names = ["ID", "UUID", "Nickname", "Niche"]
 
             for idx, account in enumerate(cached_accounts, start=1):
-                table.add_row([idx, colored(account["id"], "cyan"), colored(account["nickname"], "blue"), colored(account["niche"], "green")])
+                table.add_row([
+                    idx,
+                    colored(str(account.get("id", "")), "cyan"),
+                    colored(str(account.get("nickname", "")), "blue"),
+                    colored(str(account.get("niche", "")), "green"),
+                ])
 
             print(table)
             info("Type 'd' to delete an account.", False)
@@ -244,10 +250,12 @@ def main():
                             videos_table.field_names = ["ID", "Date", "Title"]
 
                             for idx, video in enumerate(videos, start=1):
+                                if not isinstance(video, dict):
+                                    continue
                                 videos_table.add_row([
                                     idx,
-                                    colored(video["date"], "blue"),
-                                    colored(video["title"][:60] + "...", "green")
+                                    colored(str(video.get("date", "")), "blue"),
+                                    colored(str(video.get("title", ""))[:60] + "...", "green")
                                 ])
 
                             print(videos_table)
@@ -270,7 +278,7 @@ def main():
                         ]
 
                         def job():
-                            subprocess.run(command)
+                            subprocess.run(command, stdin=subprocess.DEVNULL)
 
                         if user_input == 1:
                             # Upload Once
@@ -305,7 +313,7 @@ def main():
             warning("No accounts found in cache. Create one now?")
             user_input = question("Yes/No: ")
 
-            if user_input.lower() == "yes":
+            if user_input.strip().lower() == "yes":
                 generated_uuid = str(uuid4())
 
                 success(f" => Generated ID: {generated_uuid}")
@@ -325,7 +333,12 @@ def main():
             table.field_names = ["ID", "UUID", "Nickname", "Account Topic"]
 
             for idx, account in enumerate(cached_accounts, start=1):
-                table.add_row([idx, colored(account["id"], "cyan"), colored(account["nickname"], "blue"), colored(account["topic"], "green")])
+                table.add_row([
+                    idx,
+                    colored(str(account.get("id", "")), "cyan"),
+                    colored(str(account.get("nickname", "")), "blue"),
+                    colored(str(account.get("topic", "")), "green"),
+                ])
 
             print(table)
             info("Type 'd' to delete an account.", False)
@@ -381,10 +394,12 @@ def main():
                             posts_table.field_names = ["ID", "Date", "Content"]
 
                             for idx, post in enumerate(posts, start=1):
+                                if not isinstance(post, dict):
+                                    continue
                                 posts_table.add_row([
                                     idx,
-                                    colored(post["date"], "blue"),
-                                    colored(post["content"][:60] + "...", "green")
+                                    colored(str(post.get("date", "")), "blue"),
+                                    colored(str(post.get("content", ""))[:60] + "...", "green")
                                 ])
 
                             print(posts_table)
@@ -445,7 +460,7 @@ def main():
             warning("No products found in cache. Create one now?")
             user_input = question("Yes/No: ")
 
-            if user_input.lower() == "yes":
+            if user_input.strip().lower() == "yes":
                 affiliate_link = question(" => Enter the affiliate link: ")
                 twitter_uuid = question(" => Enter the Twitter Account UUID: ")
 
@@ -489,7 +504,11 @@ def main():
             table.field_names = ["ID", "Affiliate Link", "Twitter Account UUID"]
 
             for idx, product in enumerate(cached_products, start=1):
-                table.add_row([idx, colored(product["affiliate_link"], "cyan"), colored(product["twitter_uuid"], "blue")])
+                table.add_row([
+                    idx,
+                    colored(str(product.get("affiliate_link", "")), "cyan"),
+                    colored(str(product.get("twitter_uuid", "")), "blue"),
+                ])
 
             print(table)
 

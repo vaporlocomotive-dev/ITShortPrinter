@@ -6,9 +6,10 @@ from pathlib import Path
 
 def project_root() -> Path:
     """Return the repository root, overridable for Hermes/container workflows."""
-    return Path(
-        os.environ.get("MONEYPRINTER_ROOT", Path(__file__).resolve().parents[1])
-    ).resolve()
+    override = os.environ.get("MONEYPRINTER_ROOT", "").strip()
+    if override:
+        return Path(override).resolve()
+    return Path(__file__).resolve().parents[1]
 
 
 def youtube_firefox_profile() -> str:
