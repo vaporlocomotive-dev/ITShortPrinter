@@ -44,10 +44,15 @@ class Round14CacheSsrfAndScriptsTests(unittest.TestCase):
                 self.assertEqual([a["id"] for a in saved_after_rm["accounts"]], ["a2"])
 
                 news_path = Path(cache.get_news_cache_path())
-                news_path.write_text("{broken-news", encoding="utf-8")
-                with self.assertRaises(json.JSONDecodeError):
-                    cache.mark_news_processed("https://example.com/1")
-                self.assertEqual(news_path.read_text(encoding="utf-8"), "{broken-news")
+                news_path.write_text(
+                    json.dumps({"processed_urls": ["https://example.com/existing"], "latest_candidates": []}),
+                    encoding="utf-8",
+                )
+                with patch("builtins.open", side_effect=PermissionError("locked")):
+                    with self.assertRaises(PermissionError):
+                        cache.mark_news_processed("https://example.com/1")
+                saved_news = json.loads(news_path.read_text(encoding="utf-8"))
+                self.assertEqual(saved_news["processed_urls"], ["https://example.com/existing"])
 
     def test_safe_http_request_custom_requester_enforces_dns_ssrf_check(self):
         fake_requester = MagicMock()

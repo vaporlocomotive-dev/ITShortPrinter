@@ -98,18 +98,24 @@ def get_provider_cache_path(provider: str) -> str:
 
     raise ValueError(f"Unsupported provider '{provider}'. Expected 'twitter' or 'youtube'.")
 
-def _read_json_dict(path: str, *, strict: bool = False) -> dict:
+def _read_json_dict(path: str, *, strict: bool = False, raise_on_os_error: bool = False) -> dict:
     """Read a JSON object cache file.
 
     When ``strict=True``, return ``{}`` only if the file does not exist and
     propagate read/parse/type errors so mutators never wipe existing state.
+    When ``raise_on_os_error=True``, propagate ``OSError`` (e.g. Windows lock)
+    while still allowing recovery from empty/corrupt JSON files.
     """
     if not os.path.exists(path):
         return {}
     try:
         with open(path, 'r', encoding='utf-8') as file:
             parsed = json.load(file)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+    except OSError:
+        if strict or raise_on_os_error:
+            raise
+        return {}
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
         if strict:
             raise
         return {}
@@ -287,7 +293,7 @@ def mark_news_processed(url: str) -> None:
 
     _ensure_news_cache()
 
-    parsed = _read_json_dict(get_news_cache_path(), strict=True)
+    parsed = _read_json_dict(get_news_cache_path(), raise_on_os_error=True)
 
     raw_urls = parsed.get("processed_urls", [])
     if not isinstance(raw_urls, list):
@@ -314,7 +320,7 @@ def save_latest_news_candidates(candidates: List[dict]) -> None:
     """
     _ensure_news_cache()
 
-    parsed = _read_json_dict(get_news_cache_path(), strict=True)
+    parsed = _read_json_dict(get_news_cache_path(), raise_on_os_error=True)
 
     parsed["latest_candidates"] = candidates
 
