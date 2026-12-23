@@ -58,7 +58,7 @@ class Round17PipelineAndSetupTests(unittest.TestCase):
 
     def test_setup_local_sh_handles_models_gemini_prefix_and_atomic_config_replace(self):
         script_text = (PROJECT_ROOT / "scripts" / "setup_local.sh").read_text(encoding="utf-8")
-        self.assertIn('normalized_ollama_model.startswith("models/")', script_text)
+        self.assertIn('not ollama_model.lower().startswith("models/gemini")', script_text)
         self.assertIn("os.replace(tmp_cfg_path, cfg_path)", script_text)
 
 

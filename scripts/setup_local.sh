@@ -229,11 +229,9 @@ if installed:
     if selected is None:
         selected = installed[0]
 
-    normalized_ollama_model = ollama_model.lower()
-    if normalized_ollama_model.startswith("models/"):
-        normalized_ollama_model = normalized_ollama_model[len("models/"):]
     if not ollama_model or (
-        not normalized_ollama_model.startswith("gemini")
+        not ollama_model.lower().startswith("gemini")
+        and not ollama_model.lower().startswith("models/gemini")
         and ollama_model not in installed
     ):
         cfg["ollama_model"] = selected
