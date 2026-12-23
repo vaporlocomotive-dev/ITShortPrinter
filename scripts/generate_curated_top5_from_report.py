@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 from pathlib import Path
 
 import _bootstrap  # noqa: F401
@@ -36,6 +37,9 @@ def norm(s: str) -> str:
 
 
 def main() -> list[dict]:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8', errors='replace')
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     print('CURATED_TOP5_START', flush=True)
     print('image_provider=', get_image_provider(), flush=True)
@@ -43,7 +47,12 @@ def main() -> list[dict]:
     print('tts_provider=', get_tts_provider(), flush=True)
     print('google_key_visible=', bool(get_env_var('GOOGLE_API_KEY')), flush=True)
 
-    raw_articles = json.loads(REPORT.read_text(encoding='utf-8'))
+    if not REPORT.is_file():
+        raise SystemExit(f'Curated news report not found: {REPORT}')
+    try:
+        raw_articles = json.loads(REPORT.read_text(encoding='utf-8-sig'))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SystemExit(f'Failed to read curated news report {REPORT}: {exc}') from exc
     if not isinstance(raw_articles, list):
         raise SystemExit('Curated news report must contain a JSON array')
     articles = [article for article in raw_articles if isinstance(article, dict)]
@@ -77,6 +86,8 @@ def main() -> list[dict]:
             mark_shorts_status(article, 'selected', rank=idx)
             yt = YouTube.for_local_generation(niche='Korean IT News', language='Korean')
             path = yt.generate_video_from_news(TTS(), article)
+            if not path or not Path(path).is_file():
+                raise RuntimeError(f'Generated video file missing: {path!r}')
             abs_path = str(Path(path).resolve())
             frame_path = OUT_DIR / f'frame_rank{idx}.png'
             subtitle_path = getattr(yt, 'subtitles_path', '')

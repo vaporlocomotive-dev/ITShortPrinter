@@ -94,7 +94,7 @@ def select_articles(per_day: int = 5) -> list[dict]:
     counted_skips: set[str] = set()
 
     init_archive(DB_PATH)
-    con = sqlite3.connect(DB_PATH)
+    con = sqlite3.connect(DB_PATH, timeout=30.0)
     con.row_factory = sqlite3.Row
     try:
         rows = con.execute('''

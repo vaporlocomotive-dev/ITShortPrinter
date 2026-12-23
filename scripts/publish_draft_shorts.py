@@ -105,6 +105,7 @@ def main() -> int:
             d.quit()
         except Exception:
             pass
+        y.browser = None
 
     print("PUBLISH_DRAFTS_DONE", flush=True)
     print("PUBLISH_MANIFEST=", str(RESULTS), flush=True)

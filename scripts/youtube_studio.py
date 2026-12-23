@@ -175,13 +175,23 @@ def click_js(driver, element) -> None:
     driver.execute_script("arguments[0].click();", element)
 
 
+def _xpath_literal(value: str) -> str:
+    if '"' not in value:
+        return f'"{value}"'
+    if "'" not in value:
+        return f"'{value}'"
+    parts = value.split('"')
+    return "concat(" + ', \'"\', '.join(f'"{part}"' for part in parts) + ")"
+
+
 def click_if_text(driver, texts: Iterable[str], timeout: int = 5) -> bool:
     end = time.time() + timeout
     while time.time() < end:
         for text in texts:
+            literal = _xpath_literal(str(text))
             elements = driver.find_elements(
                 By.XPATH,
-                f'//*[normalize-space()="{text}" or contains(normalize-space(),"{text}")]',
+                f"//*[normalize-space()={literal} or contains(normalize-space(),{literal})]",
             )
             for element in elements:
                 try:
@@ -256,14 +266,17 @@ def wait_for_upload_textboxes(driver, timeout: int = 180) -> list:
 
 
 def fill_upload_metadata(driver, title: str, description: str) -> None:
-    if not title or is_hex_uuid_title(title):
+    expected_title = re.sub(r"\s+", " ", str(title or "")).strip()
+    if not expected_title or is_hex_uuid_title(expected_title):
         raise ValueError("Refusing to upload with an empty or UUID/hex-like title")
     textboxes = wait_for_upload_textboxes(driver)
-    set_textbox(textboxes[0], title)
+    set_textbox(textboxes[0], expected_title)
     set_textbox(textboxes[-1], description)
     actual_title = re.sub(r"\s+", " ", textboxes[0].text or "").strip()
-    if actual_title != title:
-        raise RuntimeError(f"Upload title field did not persist: expected={title!r}, actual={actual_title!r}")
+    if actual_title != expected_title:
+        raise RuntimeError(
+            f"Upload title field did not persist: expected={expected_title!r}, actual={actual_title!r}"
+        )
 
 
 def select_not_made_for_kids(driver) -> None:
@@ -435,27 +448,31 @@ def click_publish_or_done(
         )
 
         for button in candidates:
-            if (
-                visible(button)
-                and button.get_attribute("aria-disabled") != "true"
-                and button.get_attribute("disabled") is None
-            ):
-                click_js(driver, button)
-                return True
+            try:
+                if (
+                    visible(button)
+                    and button.get_attribute("aria-disabled") != "true"
+                    and button.get_attribute("disabled") is None
+                ):
+                    click_js(driver, button)
+                    return True
+            except Exception:
+                continue
 
-    print(
-        f"{debug_label}_BUTTONS_DEBUG=",
-        [
-            (
-                button.get_attribute("id"),
-                button.text,
-                button.get_attribute("aria-disabled"),
-                button.get_attribute("disabled"),
+    debug_rows = []
+    for button in candidates:
+        try:
+            debug_rows.append(
+                (
+                    button.get_attribute("id"),
+                    button.text,
+                    button.get_attribute("aria-disabled"),
+                    button.get_attribute("disabled"),
+                )
             )
-            for button in candidates
-        ],
-        flush=True,
-    )
+        except Exception:
+            debug_rows.append(("<stale>", "", None, None))
+    print(f"{debug_label}_BUTTONS_DEBUG=", debug_rows, flush=True)
     return False
 
 

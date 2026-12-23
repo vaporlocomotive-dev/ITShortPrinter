@@ -66,7 +66,7 @@ def select_daily_articles(per_day: int = 2) -> list[dict]:
     skipped_history = 0
 
     init_archive(DB_PATH)
-    con = sqlite3.connect(DB_PATH)
+    con = sqlite3.connect(DB_PATH, timeout=30.0)
     con.row_factory = sqlite3.Row
     try:
         rows = con.execute(

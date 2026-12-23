@@ -365,7 +365,7 @@ def _archive_fallback_candidates(
     canonical_used_urls = set(used_urls)
     for used_url in used_urls:
         canonical_used_urls.update(article_urls({"url": used_url}))
-    con = sqlite3.connect(ARCHIVE_DB)
+    con = sqlite3.connect(ARCHIVE_DB, timeout=30.0)
     con.row_factory = sqlite3.Row
     try:
         rows = con.execute(
@@ -410,7 +410,7 @@ def _archive_needs_review_keys() -> tuple[set[str], set[str], set[str]]:
     review_urls: set[str] = set()
     review_titles: set[str] = set()
 
-    con = sqlite3.connect(ARCHIVE_DB)
+    con = sqlite3.connect(ARCHIVE_DB, timeout=30.0)
     con.row_factory = sqlite3.Row
     try:
         rows = con.execute(
@@ -651,7 +651,7 @@ def write_single_item_manifest(article: Any, video_path: str, youtube: Any) -> P
     }
     manifest_item.update(review_fields)
     manifest_item.update(structure_fields)
-    run_manifest = RUN_MANIFEST_DIR / f"manifest_{int(time.time())}_{os.getpid()}.json"
+    run_manifest = RUN_MANIFEST_DIR / f"manifest_{time.time_ns()}_{os.getpid()}.json"
     atomic_write_json(run_manifest, [manifest_item])
     atomic_write_json(
         LATEST_MANIFEST,
@@ -682,7 +682,12 @@ def upload_manifest(manifest_path: Path, visibility: str) -> int:
         }
     )
     print(f"UPLOAD_SCRIPT={script.name}|visibility={visibility}", flush=True)
-    return subprocess.call([sys.executable, str(script)], cwd=str(ROOT), env=env)
+    return subprocess.call(
+        [sys.executable, str(script)],
+        cwd=str(ROOT),
+        env=env,
+        stdin=subprocess.DEVNULL,
+    )
 
 
 def run_job() -> int:
@@ -740,8 +745,9 @@ def run_job() -> int:
 
 
 def main() -> int:
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     lock_ttl_minutes = _read_positive_int_env("SHORTS_JOB_LOCK_TTL_MINUTES", 110)
     if not acquire_lock(lock_ttl_minutes):
         return 0
