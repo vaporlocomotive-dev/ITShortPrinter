@@ -70,20 +70,25 @@ def load_env_file(path: str | None = None, override: bool = False) -> None:
     if not os.path.exists(env_path):
         return
 
-    with open(env_path, "r", encoding="utf-8") as file:
-        for raw_line in file:
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, value = line.split("=", 1)
-            key = key.strip()
-            value = value.strip()
-            if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
-                value = value[1:-1]
-            if not key:
-                continue
-            if override or key not in os.environ:
-                os.environ[key] = value
+    try:
+        with open(env_path, "r", encoding="utf-8-sig") as file:
+            for raw_line in file:
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                key = key.strip()
+                if key.startswith("export "):
+                    key = key[len("export "):].strip()
+                value = value.strip()
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                    value = value[1:-1]
+                if not key:
+                    continue
+                if override or key not in os.environ:
+                    os.environ[key] = value
+    except (OSError, UnicodeDecodeError):
+        return
 
 
 def get_env_var(name: str, default: str = "") -> str:
@@ -119,10 +124,11 @@ def assert_folder_structure() -> None:
         None
     """
     # Create the .mp folder
-    if not os.path.exists(os.path.join(ROOT_DIR, ".mp")):
+    mp_dir = os.path.join(ROOT_DIR, ".mp")
+    if not os.path.exists(mp_dir):
         if get_verbose():
-            print(colored(f"=> Creating .mp folder at {os.path.join(ROOT_DIR, '.mp')}", "green"))
-        os.makedirs(os.path.join(ROOT_DIR, ".mp"))
+            print(colored(f"=> Creating .mp folder at {mp_dir}", "green"))
+        os.makedirs(mp_dir, exist_ok=True)
 
 def get_first_time_running() -> bool:
     """
@@ -140,7 +146,8 @@ def get_email_credentials() -> dict:
     Returns:
         credentials (dict): The email credentials
     """
-    return get_config_value("email", {})
+    raw = get_config_value("email", {})
+    return raw if isinstance(raw, dict) else {}
 
 def _coerce_bool_config(value, default: bool) -> bool:
     """Parse explicit config booleans without treating strings like "false" as True."""
@@ -422,7 +429,7 @@ def get_threads() -> int:
         return 2
     try:
         parsed = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 2
     return max(1, parsed)
     
@@ -516,7 +523,10 @@ def get_tts_provider() -> str:
     Returns:
         provider (str): The TTS provider. "edge" uses Microsoft Edge TTS, "kitten" uses KittenTTS, "silent" writes a valid silent WAV for smoke tests.
     """
-    return get_config_value("tts_provider", "edge")
+    raw = get_config_value("tts_provider", "edge")
+    if raw is None:
+        return "edge"
+    return str(raw).strip().lower() or "edge"
 
 def get_assemblyai_api_key() -> str:
     """
@@ -534,7 +544,10 @@ def get_stt_provider() -> str:
     Returns:
         provider (str): The STT provider
     """
-    return get_config_value("stt_provider", "local_whisper")
+    raw = get_config_value("stt_provider", "local_whisper")
+    if raw is None:
+        return "local_whisper"
+    return str(raw).strip().lower() or "local_whisper"
 
 def get_whisper_model() -> str:
     """
@@ -650,7 +663,7 @@ def get_script_sentence_length() -> int:
         return 6
     try:
         parsed = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 6
     return max(1, parsed)
 
