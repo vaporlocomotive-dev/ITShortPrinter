@@ -14,16 +14,24 @@ KITTEN_SAMPLE_RATE = 24000
 EDGE_DEFAULT_VOICE = "ko-KR-SunHiNeural"
 
 
-def _run_async(coro):
-    """Run an async coroutine from sync code."""
+EDGE_TTS_TIMEOUT_SECONDS = 180
+
+
+def _run_async(coro, timeout: float | None = EDGE_TTS_TIMEOUT_SECONDS):
+    """Run an async coroutine from sync code with a bounded timeout."""
+    async def _bounded():
+        if timeout is not None and timeout > 0:
+            return await asyncio.wait_for(coro, timeout=timeout)
+        return await coro
+
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        return asyncio.run(coro)
+        return asyncio.run(_bounded())
 
     # An event loop is already running on this thread; run the coroutine on a fresh loop in a worker thread.
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-        return executor.submit(asyncio.run, coro).result()
+        return executor.submit(asyncio.run, _bounded()).result()
 
 
 class _FfmpegCalledProcessError(subprocess.CalledProcessError):
@@ -69,6 +77,7 @@ def _convert_audio_to_wav(source_path: str, output_file: str) -> None:
                 abs_output,
             ],
             check=True,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -125,7 +134,8 @@ class TTS:
 
         import soundfile as sf
 
-        audio = self._model.generate(str(text or ""), voice=self._voice)
+        voice = str(self._voice or "").strip()
+        audio = self._model.generate(str(text or ""), voice=voice)
         sf.write(output_path, audio, KITTEN_SAMPLE_RATE)
         return output_path
 
@@ -176,6 +186,6 @@ class TTS:
                 )
             _convert_audio_to_wav(mp3_path, output_path)
         finally:
-            Path(mp3_path).unlink(missing_ok=True)
+            _remove_file_quietly(mp3_path)
 
         return output_path
