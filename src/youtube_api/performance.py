@@ -12,7 +12,7 @@ from typing import Any, Iterable
 from uuid import uuid4
 
 from config import get_youtube_channel_config
-from youtube_api.auth import DEFAULT_SCOPES, get_credentials, youtube_analytics_service, youtube_data_service
+from youtube_api.auth import DEFAULT_SCOPES, READONLY_SCOPES, get_credentials, youtube_analytics_service, youtube_data_service
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 UPLOAD_HISTORY_PATH = PROJECT_ROOT / "data" / "upload_history.json"
@@ -167,8 +167,38 @@ def get_videos(youtube, video_ids: list[str]) -> list[dict[str, Any]]:
     return videos
 
 
-def query_video_analytics(analytics, start_date: date, end_date: date) -> dict[str, dict[str, Any]]:
+def query_video_analytics(
+    analytics,
+    start_date: date,
+    end_date: date,
+    video_ids: list[str] | None = None,
+) -> dict[str, dict[str, Any]]:
     metrics = "views,estimatedMinutesWatched,averageViewDuration,averageViewPercentage,subscribersGained,subscribersLost"
+    result: dict[str, dict[str, Any]] = {}
+    if video_ids is not None:
+        cleaned_ids = [vid for vid in video_ids if isinstance(vid, str) and vid.strip()]
+        if not cleaned_ids:
+            return result
+        for i in range(0, len(cleaned_ids), 50):
+            chunk = cleaned_ids[i : i + 50]
+            response = analytics.reports().query(
+                ids="channel==MINE",
+                startDate=start_date.isoformat(),
+                endDate=end_date.isoformat(),
+                metrics=metrics,
+                dimensions="video",
+                filters=f"video=={','.join(chunk)}",
+                sort="-views",
+                maxResults=len(chunk),
+            ).execute()
+            headers = [h.get("name") for h in response.get("columnHeaders", [])]
+            for row in response.get("rows", []):
+                item = dict(zip(headers, row))
+                video_id = item.pop("video", None)
+                if video_id:
+                    result[video_id] = item
+        return result
+
     response = analytics.reports().query(
         ids="channel==MINE",
         startDate=start_date.isoformat(),
@@ -180,7 +210,6 @@ def query_video_analytics(analytics, start_date: date, end_date: date) -> dict[s
     ).execute()
     headers = [h.get("name") for h in response.get("columnHeaders", [])]
     rows = response.get("rows", [])
-    result: dict[str, dict[str, Any]] = {}
     for row in rows:
         item = dict(zip(headers, row))
         video_id = item.pop("video", None)
@@ -334,13 +363,13 @@ def build_insights(videos: list[dict[str, Any]], daily: list[dict[str, Any]]) ->
 
 
 def collect_performance_report(days: int = 28, max_videos: int = 50) -> dict[str, Any]:
-    creds = get_credentials(scopes=DEFAULT_SCOPES, interactive=False)
+    creds = get_credentials(scopes=READONLY_SCOPES, interactive=False)
     youtube = youtube_data_service(creds)
     analytics = youtube_analytics_service(creds)
     channel = get_channel_summary(youtube)
     if not channel.get("expected_channel_match"):
         raise RuntimeError(f"Authorized channel mismatch: {channel}")
-    end_date = date.today() - timedelta(days=1)
+    end_date = datetime.now(timezone.utc).date() - timedelta(days=1)
     start_date = end_date - timedelta(days=max(days - 1, 0))
     uploads_playlist = channel.get("uploads_playlist")
     video_ids = (
@@ -349,7 +378,7 @@ def collect_performance_report(days: int = 28, max_videos: int = 50) -> dict[str
         else []
     )
     videos_raw = get_videos(youtube, video_ids)
-    analytics_by_video = query_video_analytics(analytics, start_date, end_date)
+    analytics_by_video = query_video_analytics(analytics, start_date, end_date, video_ids=video_ids)
     daily = query_daily_analytics(analytics, start_date, end_date)
     history_by_id = upload_history_by_video_id(load_upload_history())
     videos = [normalize_video(item, analytics_by_video, history_by_id) for item in videos_raw]
@@ -400,11 +429,19 @@ def write_report_files(report: dict[str, Any], output_dir: Path | None = None) -
     return {"json": str(json_path), "markdown": str(md_path)}
 
 
+def _clean_markdown_inline(value: Any, *, max_len: int | None = None) -> str:
+    text = re.sub(r"[\r\n]+", " ", str(value or "")).strip()
+    text = text.replace("|", " ").replace("[", "(").replace("]", ")")
+    if max_len is not None:
+        return text[:max_len]
+    return text
+
+
 def render_video_table(videos: list[dict[str, Any]], limit: int = 10) -> str:
     lines = ["|순위|기간조회수|평균시청|유지율|순구독|제목|", "|---:|---:|---:|---:|---:|---|"]
     for idx, v in enumerate(videos[:limit], 1):
         a = v["analytics_window"]
-        title = v["title"].replace("|", " ")[:70]
+        title = _clean_markdown_inline(v.get("title"), max_len=70)
         lines.append(
             f"|{idx}|{a['views']}|{a['average_view_duration_seconds']:.1f}s|{a['retention_signal_percentage']:.1f}%|{a['net_subscribers']}|[{title}]({v['url']})|"
         )
@@ -421,7 +458,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         category_lines.append(f"|{cat}|{values['videos']}|{values['views']}|{values['net_subscribers']}|")
     scope_warnings = insights.get("scope_warnings", [])
     warning_block = "없음" if not scope_warnings else "\n".join(
-        f"- {w['title']} ({', '.join(w['categories'])})" for w in scope_warnings
+        f"- {_clean_markdown_inline(w.get('title'))} ({', '.join(w['categories'])})" for w in scope_warnings
     )
     return f"""# YouTube Shorts 성과 분석 준비 리포트
 

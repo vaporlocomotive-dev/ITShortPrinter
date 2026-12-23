@@ -104,7 +104,10 @@ def load_credentials(scopes: Iterable[str] | None = None) -> Credentials | None:
         return None
     # Load with scopes=None so persisted superset scopes are preserved instead of
     # being overwritten/downgraded by narrower caller scopes during refresh.
-    creds = Credentials.from_authorized_user_file(str(TOKEN_PATH), scopes=None)
+    try:
+        creds = Credentials.from_authorized_user_file(str(TOKEN_PATH), scopes=None)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return None
     if not _has_requested_scopes(creds, requested_scopes):
         return None
     return creds
