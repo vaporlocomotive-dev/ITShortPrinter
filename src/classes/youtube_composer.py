@@ -194,8 +194,15 @@ def create_image_sequence(
 
     if not image_paths:
         raise ValueError("Cannot compose video because no images were provided.")
-    if duration <= 0:
+    if duration is None or isinstance(duration, bool):
         raise ValueError("Cannot compose video because narration duration is empty.")
+    try:
+        duration_val = float(duration)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Cannot compose video because narration duration is invalid.") from exc
+    if not math.isfinite(duration_val) or duration_val <= 0:
+        raise ValueError("Cannot compose video because narration duration is empty.")
+    duration = duration_val
 
     selected_paths = _select_visual_paths(image_paths, duration)
     transition = _effective_transition_seconds(
@@ -289,13 +296,23 @@ def prepare_background_music(
         raise ValueError("Background music target duration must be positive.")
 
     safe_fade = max(0.0, min(float(fade_seconds or 0.0), target_duration / 3))
+    raw_bg_duration = getattr(background_clip, "duration", None)
+    if raw_bg_duration is None or isinstance(raw_bg_duration, bool):
+        raise ValueError("Background music clip duration must be positive.")
+    try:
+        bg_duration = float(raw_bg_duration)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Background music clip duration must be a positive number.") from exc
+    if not math.isfinite(bg_duration) or bg_duration <= 0:
+        raise ValueError("Background music clip duration must be positive.")
+
     background_clip = background_clip.set_fps(audio_fps)
-    if getattr(background_clip, "duration", 0) and background_clip.duration < target_duration:
+    if bg_duration < target_duration:
         background_clip = background_clip.fx(afx.audio_loop, duration=target_duration)
     else:
         background_clip = background_clip.subclip(
             0,
-            min(float(background_clip.duration or target_duration), target_duration),
+            min(bg_duration, target_duration),
         )
     background_clip = background_clip.set_duration(target_duration)
     if safe_fade > 0:
@@ -312,8 +329,14 @@ def _audio_peak_level(
     """Compute the absolute peak level using chunked audio iteration when available."""
     import numpy as np
 
-    duration = float(getattr(audio_clip, "duration", 0) or 0)
-    if duration <= 0:
+    raw_duration = getattr(audio_clip, "duration", 0)
+    if raw_duration is None or isinstance(raw_duration, bool):
+        return 0.0
+    try:
+        duration = float(raw_duration)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(duration) or duration <= 0:
         return 0.0
 
     def _array_peak(arr) -> float:
@@ -406,10 +429,12 @@ def prepare_narration_audio(
     if peak <= 0:
         return narration_clip
 
-    safe_target = max(0.05, min(float(target_peak or DEFAULT_NARRATION_TARGET_PEAK), 0.98))
+    resolved_target = DEFAULT_NARRATION_TARGET_PEAK if target_peak is None else float(target_peak)
+    safe_target = max(0.05, min(resolved_target, 0.98))
     gain = safe_target / peak
     if gain > 1:
-        gain = min(gain, max(1.0, float(max_gain or DEFAULT_NARRATION_MAX_GAIN)))
+        resolved_max_gain = DEFAULT_NARRATION_MAX_GAIN if max_gain is None else float(max_gain)
+        gain = min(gain, max(1.0, resolved_max_gain))
     if abs(gain - 1.0) < 0.02:
         return narration_clip
     return narration_clip.fx(afx.volumex, gain)
@@ -423,7 +448,8 @@ def limit_audio_peak(
     from moviepy.editor import afx
 
     peak = _audio_peak_level(audio_clip)
-    safe_target = max(0.05, min(float(target_peak or DEFAULT_FINAL_AUDIO_TARGET_PEAK), 0.98))
+    resolved_target = DEFAULT_FINAL_AUDIO_TARGET_PEAK if target_peak is None else float(target_peak)
+    safe_target = max(0.05, min(resolved_target, 0.98))
     if peak <= safe_target or peak <= 0:
         return audio_clip
     return audio_clip.fx(afx.volumex, safe_target / peak)

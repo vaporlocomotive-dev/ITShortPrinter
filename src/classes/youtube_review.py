@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import shutil
 import re
 import tempfile
@@ -275,11 +276,12 @@ def _subtitle_artifact_quality(subtitle_path: str | Path | None) -> dict:
             "warnings": ["structure_subtitle_file_missing"],
         }
 
+    warnings: list[str] = []
     try:
         file_bytes = path.stat().st_size
     except OSError:
         file_bytes = None
-    warnings: list[str] = []
+        warnings.append("structure_subtitle_file_unreadable")
     if file_bytes is not None and file_bytes <= 0:
         warnings.append("structure_subtitle_file_empty")
 
@@ -646,7 +648,7 @@ def build_structure_quality_fields(
             if average_subtitle_seconds is not None
             else None
         ),
-        "structure_warnings": warnings,
+        "structure_warnings": _unique_review_warnings(warnings),
         "structure_quality_pass": not warnings,
     }
 
@@ -868,7 +870,7 @@ def _video_quality_warnings(
             if width < SHORTS_TARGET_SIZE[0] or height < SHORTS_TARGET_SIZE[1]:
                 warnings.append("video_resolution_below_1080x1920")
 
-    if duration <= 0:
+    if not math.isfinite(duration) or duration <= 0:
         warnings.append("video_duration_missing")
     elif duration < MIN_REVIEW_DURATION_SECONDS:
         warnings.append("video_duration_under_5s")
@@ -877,7 +879,7 @@ def _video_quality_warnings(
     elif duration > MAX_REVIEW_DURATION_SECONDS:
         warnings.append("video_duration_over_180s")
 
-    if fps <= 0:
+    if not math.isfinite(fps) or fps <= 0:
         warnings.append("video_fps_missing")
     elif fps < MIN_REVIEW_FPS:
         warnings.append("video_fps_below_24")
@@ -886,7 +888,7 @@ def _video_quality_warnings(
 
     if file_size_bytes is None:
         warnings.append("video_file_size_missing")
-    elif duration >= MIN_REVIEW_DURATION_SECONDS:
+    elif math.isfinite(duration) and duration >= MIN_REVIEW_DURATION_SECONDS:
         bytes_per_second = file_size_bytes / max(duration, 0.1)
         if bytes_per_second < MIN_BYTES_PER_SECOND:
             warnings.append("video_file_size_low_for_duration")
@@ -1115,6 +1117,9 @@ def extract_video_review_frame(
         }
     finally:
         if clip is not None:
-            clip.close()
+            try:
+                clip.close()
+            except Exception:
+                pass
         if temp_path is not None:
             temp_path.unlink(missing_ok=True)

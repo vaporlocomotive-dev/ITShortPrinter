@@ -64,10 +64,15 @@ def build_video_body(
 
 def _authorized_channel_ids(youtube_service) -> set[str]:
     response = youtube_service.channels().list(part="id", mine=True).execute()
+    if not isinstance(response, dict):
+        return set()
+    items = response.get("items")
+    if not isinstance(items, list):
+        return set()
     return {
         str(item.get("id", "")).strip()
-        for item in response.get("items", [])
-        if str(item.get("id", "")).strip()
+        for item in items
+        if isinstance(item, dict) and str(item.get("id", "")).strip()
     }
 
 
@@ -109,6 +114,7 @@ def upload_video(
     if not path.is_file():
         raise FileNotFoundError(f"Upload video not found: {path}")
 
+    expected_channel_id = str(expected_channel_id or "").strip()
     _require_expected_channel_for_visibility(visibility, expected_channel_id)
 
     from googleapiclient.http import MediaFileUpload
@@ -144,7 +150,7 @@ def upload_video(
                 close()
         except Exception:
             pass
-    video_id = str(response.get("id", "")).strip()
+    video_id = str(response.get("id", "")).strip() if isinstance(response, dict) else ""
     if not video_id:
         raise RuntimeError(f"YouTube API upload did not return a video id: {response}")
 

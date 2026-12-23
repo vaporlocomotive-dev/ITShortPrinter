@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+import math
 
 from config import get_news_pipeline_config
 from status import warning
@@ -30,6 +31,47 @@ from .ranker import (
 )
 from .sources import PHASE_1_SOURCES, PRODUCT_LAUNCH_SOURCES
 
+_ALERT_ALLOWED_TIERS = frozenset({"official_primary", "standards_primary", "news_secondary"})
+
+
+def _build_source_tier_map() -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    for source in (*PHASE_1_SOURCES, *PRODUCT_LAUNCH_SOURCES):
+        tier = str(source.get("tier") or "").strip()
+        if not tier:
+            continue
+        for key in (source.get("id"), source.get("name")):
+            normalized = str(key or "").strip().lower()
+            if normalized:
+                mapping[normalized] = tier
+    return mapping
+
+
+_SOURCE_TIER_BY_KEY = _build_source_tier_map()
+
+
+def _safe_int_score(value, default: int = 0) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(numeric):
+        return default
+    return int(round(numeric))
+
+
+def _resolve_source_tier(item: dict, source_id: str) -> str:
+    explicit = str(item.get("source_tier") or "").strip()
+    if explicit:
+        return explicit
+    for candidate in (source_id, item.get("source"), item.get("source_name")):
+        key = str(candidate or "").strip().lower()
+        if key and key in _SOURCE_TIER_BY_KEY:
+            return _SOURCE_TIER_BY_KEY[key]
+    return "news_secondary"
+
 
 def _advanced_article_to_ranked_dict(article) -> dict:
     """Convert NewsPipeline articles to the lightweight ranked-news contract."""
@@ -39,14 +81,10 @@ def _advanced_article_to_ranked_dict(article) -> dict:
         else dict(article)
     )
     summary = item.get("summary") or item.get("content", "")
-    base_score = item.get("score", 0)
-    try:
-        base_score = int(round(float(base_score)))
-    except (TypeError, ValueError):
-        base_score = 0
+    base_score = _safe_int_score(item.get("score", 0), default=0)
     text = f"{item.get('title', '')} {summary}".lower()
-    source_tier = item.get("source_tier") or "news_secondary"
     source_id = item.get("source_id") or item.get("source", "")
+    source_tier = _resolve_source_tier(item, source_id)
     canonical_url = item.get("canonical_url") or item.get("url", "")
     classification_input = {
         **item,
@@ -94,7 +132,13 @@ def _advanced_article_to_ranked_dict(article) -> dict:
         "topic_bucket": bucket,
         "shorts_score": shorts_score,
         "strategy_priority_bonus": policy_bonus,
-        "alert_allowed": shorts_score >= 75 and not speculative,
+        "alert_allowed": (
+            shorts_score >= 75
+            and not speculative
+            and float(confidence) >= 0.65
+            and source_tier in _ALERT_ALLOWED_TIERS
+            and not is_channel_scope_excluded(classification_record)
+        ),
         "rumor_status": rumor_status,
         "advanced_scores": {
             "public_interest": item.get("public_interest_score", 0),
@@ -159,7 +203,7 @@ def rank_product_slot_articles(articles: list[dict]) -> list[dict]:
                 band = 4
             else:
                 band = 3
-        return band, -int(item.get("shorts_score", 0) or 0)
+        return band, -_safe_int_score(item.get("shorts_score", 0), default=0)
 
     return sorted(articles, key=priority)
 

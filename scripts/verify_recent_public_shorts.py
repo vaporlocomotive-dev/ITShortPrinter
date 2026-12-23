@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 
 import _bootstrap  # noqa: F401
@@ -19,6 +20,13 @@ VERIFY = OUT / 'verify_public_manifest.json'
 SCREEN = OUT / 'verify_public_list.png'
 
 
+_PUBLIC_LABEL_RE = re.compile(r"(?<!비)(?<!일부\s)(?<!일부)공개|\bPublic\b")
+
+
+def _body_has_public(body: str) -> bool:
+    return bool(_PUBLIC_LABEL_RE.search(body or ""))
+
+
 def _load_expected_urls() -> list[str]:
     expected_urls: list[str] = []
     for p in (OUT / 'publish_manifest_public.json', OUT / 'upload_manifest_public.json'):
@@ -26,7 +34,7 @@ def _load_expected_urls() -> list[str]:
             continue
         try:
             data = json.loads(p.read_text(encoding='utf-8'))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             print(f'SKIP_UNREADABLE_MANIFEST|path={p}|error={exc}', flush=True)
             continue
         if not isinstance(data, list):
@@ -74,9 +82,10 @@ def main() -> dict:
         verify_expected_studio_channel(d, expected_channel_id, expected_channel_name)
         body = d.find_element(By.TAG_NAME, 'body').text
         active_expected_channel = True
+        body_has_public = _body_has_public(body)
         print('ACTIVE_EXPECTED_CHANNEL=', active_expected_channel, flush=True)
         print('BODY_HAS_DRAFT=', ('초안' in body or 'Draft' in body), flush=True)
-        print('BODY_HAS_PUBLIC=', ('공개' in body or 'Public' in body), flush=True)
+        print('BODY_HAS_PUBLIC=', body_has_public, flush=True)
         rows = []
         for i, row in enumerate(d.find_elements(By.TAG_NAME, 'ytcp-video-row')[:12], 1):
             text = row.text
@@ -93,12 +102,13 @@ def main() -> dict:
             'expected_urls': expected_urls,
             'active_expected_channel': active_expected_channel,
             'body_has_draft': ('초안' in body or 'Draft' in body),
-            'body_has_public': ('공개' in body or 'Public' in body),
+            'body_has_public': body_has_public,
             'rows': rows,
             'screenshot': str(SCREEN),
         }
         atomic_write_json(VERIFY, result)
     finally:
+        y.browser = None
         try:
             d.quit()
         except Exception:

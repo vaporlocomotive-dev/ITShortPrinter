@@ -61,9 +61,20 @@ def remove_forbidden_choice_questions(script: str, article: dict | None) -> str:
 
 
 def format_article_for_prompt(article: dict) -> str:
-    brands = ", ".join(article.get("brands", [])) or "unknown"
-    technologies = ", ".join(article.get("technologies", [])) or "unknown"
-    angle = article.get("shorts_angle") or {}
+    raw_brands = article.get("brands")
+    brands = (
+        ", ".join(str(b) for b in raw_brands if b is not None and str(b).strip())
+        if isinstance(raw_brands, (list, tuple, set))
+        else (str(raw_brands).strip() if isinstance(raw_brands, str) else "")
+    ) or "unknown"
+    raw_technologies = article.get("technologies")
+    technologies = (
+        ", ".join(str(t) for t in raw_technologies if t is not None and str(t).strip())
+        if isinstance(raw_technologies, (list, tuple, set))
+        else (str(raw_technologies).strip() if isinstance(raw_technologies, str) else "")
+    ) or "unknown"
+    raw_angle = article.get("shorts_angle")
+    angle = raw_angle if isinstance(raw_angle, dict) else {}
     return "\n".join(
         [
             f"Title: {article.get('title', '')}",

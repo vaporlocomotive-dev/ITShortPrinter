@@ -86,6 +86,10 @@ def main():
     verbose = get_verbose()
 
     if purpose == "twitter":
+        missing = [k for k in ("id", "nickname", "firefox_profile", "topic") if not acc.get(k)]
+        if missing:
+            error(f"Twitter account {account_id} is missing required fields: {', '.join(missing)}")
+            sys.exit(1)
         if verbose:
             info("Initializing Twitter...")
         twitter = Twitter(
@@ -101,6 +105,10 @@ def main():
         finally:
             _close_twitter_browser(twitter)
     elif purpose == "youtube":
+        missing = [k for k in ("id", "nickname", "niche", "language") if not acc.get(k)]
+        if missing:
+            error(f"YouTube account {account_id} is missing required fields: {', '.join(missing)}")
+            sys.exit(1)
         tts = TTS()
         if verbose:
             info("Initializing YouTube...")
@@ -115,9 +123,10 @@ def main():
         if upload_success:
             if verbose:
                 success("Uploaded Short.")
+            metadata = youtube.metadata if isinstance(getattr(youtube, "metadata", None), dict) else {}
             maybe_crosspost_youtube_short(
                 video_path=youtube.video_path,
-                title=youtube.metadata.get("title", ""),
+                title=metadata.get("title", ""),
                 interactive=False,
             )
         else:

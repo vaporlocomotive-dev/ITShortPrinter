@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import dataclasses
 import os
 import sys
 
@@ -59,12 +60,26 @@ def load_cached_articles() -> list[NewsArticle]:
     Returns:
         articles (list[NewsArticle]): Cached articles
     """
+    allowed_fields = {field.name for field in dataclasses.fields(NewsArticle)}
+    defaults = {
+        "source": "",
+        "url": "",
+        "title": "",
+        "published_at": "",
+        "summary": "",
+        "content": "",
+        "score": 0,
+    }
     articles = []
     for item in get_latest_news_candidates():
         if not isinstance(item, dict):
             continue
+        filtered = {key: value for key, value in item.items() if key in allowed_fields}
+        for key, default_value in defaults.items():
+            if key not in filtered:
+                filtered[key] = default_value
         try:
-            articles.append(NewsArticle(**item))
+            articles.append(NewsArticle(**filtered))
         except TypeError:
             continue
     return articles

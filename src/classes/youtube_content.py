@@ -63,17 +63,55 @@ def clean_generated_korean_text(text: str) -> str:
         text = text.replace(old, new)
     text = re.sub(r"```(?:json)?|```", "", text, flags=re.IGNORECASE)
     text = re.sub(r"(?m)^\s*(?:NARRATOR|VOICEOVER|대본|내레이션)\s*[:：-]\s*", "", text, flags=re.IGNORECASE)
-    text = re.sub(r"(?m)^\s*(?:[-*•]+|\d+[.)])\s+", "", text)
+    text = re.sub(r"(?m)^\s*(?:[-*•]+|\d{1,2}(?!\d)[.)])\s+", "", text)
     text = re.sub(r"[\u1100-\u11ff]+", "", text)
     text = re.sub(r"\s+", " ", text).strip()
     return text
+
+
+def _strip_outer_delimiters(title: str) -> str:
+    """Strip wrapping quotes or balanced outer bracket pairs without mangling prefixes/suffixes."""
+    quote_chars = "\"'“”‘’"
+    bracket_pairs = {"[": "]", "(": ")", "{": "}", "<": ">"}
+    changed = True
+    while changed and title:
+        changed = False
+        stripped = title.strip()
+        if stripped != title:
+            title = stripped
+            changed = True
+        if not title:
+            break
+        if title[0] in quote_chars or title[-1] in quote_chars:
+            trimmed = title.strip(quote_chars).strip()
+            if trimmed != title:
+                title = trimmed
+                changed = True
+                continue
+        open_ch = title[0]
+        close_ch = bracket_pairs.get(open_ch)
+        if close_ch and len(title) >= 2 and title[-1] == close_ch:
+            depth = 0
+            wraps_entire_string = True
+            for idx, ch in enumerate(title):
+                if ch == open_ch:
+                    depth += 1
+                elif ch == close_ch:
+                    depth -= 1
+                    if depth == 0 and idx < len(title) - 1:
+                        wraps_entire_string = False
+                        break
+            if wraps_entire_string and depth == 0:
+                title = title[1:-1].strip()
+                changed = True
+    return title
 
 
 def clean_metadata_title(title: str, source_text: str | list | tuple = "") -> str:
     """Normalize title text used for upload metadata and persistent overlays."""
     title = clean_generated_korean_text(title)
     title = re.sub(r"^\s*(?:제목|Title)\s*[:：-]\s*", "", title, flags=re.IGNORECASE)
-    title = re.sub(r"^[\"'“”‘’\[\]{}()<>]+|[\"'“”‘’\[\]{}()<>]+$", "", title).strip()
+    title = _strip_outer_delimiters(title)
 
     hype_replacements = {
         "국내 최초!": "",
@@ -132,7 +170,7 @@ def clean_metadata_title(title: str, source_text: str | list | tuple = "") -> st
 
 def normalize_news_article(article) -> dict:
     """Normalize supported news article shapes into the shorts prompt contract."""
-    if is_dataclass(article):
+    if is_dataclass(article) and not isinstance(article, type):
         raw_article = asdict(article)
     elif isinstance(article, dict):
         raw_article = dict(article)

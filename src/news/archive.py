@@ -85,8 +85,12 @@ def _connect(db_path: str | Path | None = None) -> sqlite3.Connection:
     path = Path(db_path) if db_path else _default_db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(path, factory=ClosingConnection)
-    con.execute("PRAGMA journal_mode=WAL")
-    con.execute("PRAGMA busy_timeout=5000")
+    try:
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA busy_timeout=5000")
+    except Exception:
+        con.close()
+        raise
     return con
 
 
@@ -170,7 +174,11 @@ def init_archive(db_path: str | Path | None = None) -> Path:
         }
         for column, sql in migrations.items():
             if column not in existing_columns:
-                con.execute(sql)
+                try:
+                    con.execute(sql)
+                except sqlite3.OperationalError as exc:
+                    if "duplicate column name" not in str(exc).lower():
+                        raise
         con.execute("CREATE INDEX IF NOT EXISTS idx_articles_archived_at ON articles(archived_at)")
         con.execute("CREATE INDEX IF NOT EXISTS idx_articles_published_at ON articles(published_at)")
         con.execute("CREATE INDEX IF NOT EXISTS idx_articles_source_id ON articles(source_id)")

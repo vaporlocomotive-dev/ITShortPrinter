@@ -38,8 +38,11 @@ def _read_int_env(name: str, default: int) -> int:
 
 
 def _item_rank(item: dict, fallback: int) -> int:
+    raw = item.get("rank", fallback)
+    if isinstance(raw, bool):
+        return fallback
     try:
-        return int(item.get("rank", fallback))
+        return int(raw)
     except (TypeError, ValueError):
         return fallback
 
@@ -77,13 +80,22 @@ def append_upload_history(entry: dict) -> None:
         write_history(UPLOAD_HISTORY, history)
 
 
-def _reservation_key(item: dict) -> str:
-    return str(item.get("article_url") or item.get("article_title") or item.get("title") or item.get("video_path") or "")
+def _reservation_key(item: dict, title: str = "") -> str:
+    metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+    return str(
+        item.get("article_url")
+        or item.get("article_title")
+        or item.get("title")
+        or metadata.get("title")
+        or title
+        or item.get("video_path")
+        or ""
+    ).strip()
 
 
 def reserve_upload_item(item: dict, title: str) -> str | None:
     """Atomically reserve an article before YouTube API upload."""
-    reservation_key = _reservation_key(item)
+    reservation_key = _reservation_key(item, title)
     reservation = {
         "article_title": item.get("article_title") or title,
         "article_url": item.get("article_url"),
@@ -104,23 +116,26 @@ def reserve_upload_item(item: dict, title: str) -> str | None:
     return None
 
 
-def finalize_upload_reservation(item: dict, result: dict) -> None:
-    reservation_key = _reservation_key(item)
+def finalize_upload_reservation(item: dict, result: dict, title: str = "") -> None:
+    reservation_key = _reservation_key(item, title or str(result.get("title") or ""))
     with file_lock(UPLOAD_HISTORY_LOCK):
         history = load_history(UPLOAD_HISTORY)
         replaced = False
-        for idx, existing in enumerate(history):
-            if isinstance(existing, dict) and existing.get("reservation_key") == reservation_key:
-                history[idx] = result
-                replaced = True
-                break
+        if reservation_key:
+            for idx, existing in enumerate(history):
+                if isinstance(existing, dict) and existing.get("reservation_key") == reservation_key:
+                    history[idx] = result
+                    replaced = True
+                    break
         if not replaced and not duplicate_reason(result, history):
             history.append(result)
         write_history(UPLOAD_HISTORY, history)
 
 
-def clear_upload_reservation(item: dict) -> None:
-    reservation_key = _reservation_key(item)
+def clear_upload_reservation(item: dict, title: str = "") -> None:
+    reservation_key = _reservation_key(item, title)
+    if not reservation_key:
+        return
     with file_lock(UPLOAD_HISTORY_LOCK):
         history = [
             existing
@@ -331,12 +346,18 @@ def upload_manifest_with_api(
                 title=title,
                 description=desc,
                 visibility=visibility,
-                notify_subscribers=os.environ.get("YOUTUBE_NOTIFY_SUBSCRIBERS", "").lower()
+                notify_subscribers=os.environ.get("YOUTUBE_NOTIFY_SUBSCRIBERS", "").strip().lower()
                 in {"1", "true", "yes"},
                 expected_channel_id=expected_channel_id,
             )
         except Exception:
-            clear_upload_reservation(item)
+            try:
+                clear_upload_reservation(item, title)
+            except Exception as cleanup_exc:
+                print(
+                    f"UPLOAD_{rank}_RESERVATION_CLEANUP_FAILED|error={cleanup_exc}",
+                    flush=True,
+                )
             raise
         result = {
             "rank": rank,
@@ -355,9 +376,9 @@ def upload_manifest_with_api(
             "upload_provider": "youtube_api",
         }
         if update_history:
-            finalize_upload_reservation(item, result)
+            finalize_upload_reservation(item, result, title)
         else:
-            clear_upload_reservation(item)
+            clear_upload_reservation(item, title)
         results.append(result)
         _write_results(output_manifest, results)
         if update_archive:

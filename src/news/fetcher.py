@@ -12,7 +12,6 @@ from email.utils import parsedate_to_datetime
 from utils import DEFAULT_MAX_HTTP_BYTES, safe_urlopen_read, validate_http_url
 
 
-_CDATA_SPLIT_RE = re.compile(r"(<!\[CDATA\[.*?\]\]>)", flags=re.DOTALL)
 _ILLEGAL_XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 _UNSUPPORTED_XML_ENTITY_RE = re.compile(
     r"&(?!amp;|lt;|gt;|apos;|quot;|#[0-9]+;|#x[0-9a-fA-F]+;)"
@@ -47,10 +46,23 @@ def _decode_xml_bytes(raw_bytes: bytes) -> str:
 
 def _escape_unsupported_xml_entities(xml_text: str) -> str:
     cleaned = _ILLEGAL_XML_CTRL_RE.sub("", str(xml_text or "")).lstrip("\ufeff \t\r\n")
-    parts = _CDATA_SPLIT_RE.split(cleaned)
-    for index in range(0, len(parts), 2):
-        parts[index] = _UNSUPPORTED_XML_ENTITY_RE.sub("&amp;", parts[index])
-    return "".join(parts)
+    out: list[str] = []
+    pos = 0
+    length = len(cleaned)
+    while pos < length:
+        cdata_start = cleaned.find("<![CDATA[", pos)
+        if cdata_start == -1:
+            out.append(_UNSUPPORTED_XML_ENTITY_RE.sub("&amp;", cleaned[pos:]))
+            break
+        cdata_end = cleaned.find("]]>", cdata_start + 9)
+        if cdata_end == -1:
+            out.append(_UNSUPPORTED_XML_ENTITY_RE.sub("&amp;", cleaned[pos:]))
+            break
+        if cdata_start > pos:
+            out.append(_UNSUPPORTED_XML_ENTITY_RE.sub("&amp;", cleaned[pos:cdata_start]))
+        out.append(cleaned[cdata_start : cdata_end + 3])
+        pos = cdata_end + 3
+    return "".join(out)
 
 
 def _atom_entry_link(item: ET.Element) -> str:
@@ -70,19 +82,26 @@ def _atom_entry_link(item: ET.Element) -> str:
     return fallback
 
 
-def _text(element: ET.Element | None, default: str = "") -> str:
+def _text(element: ET.Element | None, default: str = "", *, unescape: bool = True) -> str:
     if element is None:
         return default
     text = "".join(element.itertext()).strip()
     if not text:
         return default
-    return html.unescape(text)
+    return html.unescape(text) if unescape else text
 
 
-def _child_text(element: ET.Element, local_name: str, default: str = "") -> str:
-    return _text(element.find(local_name)) or _text(
+def _child_text(
+    element: ET.Element,
+    local_name: str,
+    default: str = "",
+    *,
+    unescape: bool = True,
+) -> str:
+    return _text(element.find(local_name), unescape=unescape) or _text(
         element.find(f"{{http://www.w3.org/2005/Atom}}{local_name}"),
         default,
+        unescape=unescape,
     )
 
 
@@ -105,7 +124,7 @@ def parse_rss(xml_text: str, source_id: str, source_name: str, source_tier: str,
     fetched_at = datetime.now(timezone.utc).isoformat()
     for item in items:
         title = _child_text(item, "title")
-        link = _child_text(item, "link")
+        link = _child_text(item, "link", unescape=False)
         if not link:
             link = _atom_entry_link(item)
         if link:

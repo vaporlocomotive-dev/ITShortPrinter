@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import time
@@ -196,13 +197,19 @@ def semantic_topics_similar(left: str, right: str) -> bool:
 
 
 def _is_recent_topic_item(item: dict[str, Any], now: float) -> bool:
-    raw_timestamp = item.get("uploaded_at_unix") or item.get("reserved_at_unix")
+    raw_timestamp = item.get("uploaded_at_unix")
+    if raw_timestamp in (None, ""):
+        raw_timestamp = item.get("reserved_at_unix")
     if raw_timestamp in (None, ""):
         # Legacy rows have no timestamp; retain the prior conservative behavior.
         return True
+    if isinstance(raw_timestamp, bool):
+        return True
     try:
         timestamp = float(raw_timestamp)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        return True
+    if not math.isfinite(timestamp):
         return True
     return now - timestamp <= SEMANTIC_TOPIC_WINDOW_SECONDS
 
@@ -216,11 +223,14 @@ def is_stale_pending_upload(
     """Return whether a pending-upload reservation is too old to block reuse."""
     if item.get("upload_status") != "pending_upload":
         return False
+    raw_reserved_at = item.get("reserved_at_unix")
+    if isinstance(raw_reserved_at, bool):
+        return True
     try:
-        reserved_at = float(item.get("reserved_at_unix") or 0)
-    except (TypeError, ValueError):
-        reserved_at = 0
-    if reserved_at <= 0:
+        reserved_at = float(raw_reserved_at or 0)
+    except (TypeError, ValueError, OverflowError):
+        return True
+    if not math.isfinite(reserved_at) or reserved_at <= 0:
         return True
     return (time.time() if now is None else now) - reserved_at > stale_seconds
 
@@ -381,5 +391,5 @@ def file_lock(lock_path: Path, stale_seconds: int = _LOCK_STALE_SECONDS):
                     break
                 except PermissionError:
                     if attempt == 7:
-                        raise
+                        break
                     time.sleep(0.01 * (attempt + 1))

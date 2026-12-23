@@ -571,8 +571,9 @@ def consume_hermes_queued_image(images: list[str]) -> str | None:
             image_path = _persist_local_image(resolved_source, images, "queued Hermes")
         except Exception as exc:  # noqa: BLE001 - quarantine corrupt queued image and continue
             warning(f'Skipping unreadable queued Hermes image "{resolved_source}": {type(exc).__name__}: {exc}')
+            corrupt_dest = resolved_source.with_suffix(resolved_source.suffix + ".corrupt")
             try:
-                shutil.move(str(resolved_source), str(resolved_source.with_suffix(resolved_source.suffix + ".corrupt")))
+                os.replace(str(resolved_source), str(corrupt_dest))
             except OSError:
                 try:
                     resolved_source.unlink()
@@ -695,6 +696,9 @@ def generate_placeholder_image(prompt: str, images: list[str]) -> str:
             "/mnt/c/Windows/Fonts/malgun.ttf",
             "/mnt/c/Windows/Fonts/malgunbd.ttf",
             os.path.join(get_fonts_dir(), get_font()),
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         ]
         for candidate in candidates:

@@ -31,6 +31,7 @@ from config import (  # noqa: E402
     get_tts_provider,
     load_env_file,
 )
+import llm_provider  # noqa: E402
 import utils  # noqa: E402
 
 MAX_PREFLIGHT_RESPONSE_BYTES = 1024 * 1024  # 1 MiB
@@ -106,14 +107,27 @@ def check_url(
 
 
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
     load_env_file(os.path.join(ROOT_DIR, ".env"))
 
     if not os.path.exists(CONFIG_PATH):
         fail(f"Missing config file: {CONFIG_PATH}")
         return 1
 
-    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-        cfg = json.load(f)
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        fail(f"Failed to read config file {CONFIG_PATH}: {exc}")
+        return 1
+
+    if not isinstance(cfg, dict):
+        fail(f"Config file must contain a JSON object: {CONFIG_PATH}")
+        return 1
 
     failures = 0
 
@@ -128,7 +142,7 @@ def main() -> int:
     api_key = get_nanobanana2_api_key()
     using_gemini_text = (
         text_provider == "gemini"
-        or configured_text_model.lower().startswith("gemini")
+        or llm_provider._is_gemini_model(configured_text_model)
     )
 
     ok(f"stt_provider={stt_provider}")
@@ -169,7 +183,7 @@ def main() -> int:
 
                 completed = subprocess.run(
                     command,
-                    input=None,
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     encoding="utf-8",
                     errors="replace",

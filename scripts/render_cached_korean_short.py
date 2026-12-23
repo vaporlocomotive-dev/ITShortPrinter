@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import dataclasses
+import datetime
 import os
 import sys
 
@@ -23,13 +24,10 @@ def format_korean_date(raw_value: str) -> str:
     if len(date_value) == 10 and date_value[4] == "-" and date_value[7] == "-":
         year, month, day = date_value.split("-")
         try:
-            year_int = int(year)
-            month_int = int(month)
-            day_int = int(day)
+            parsed = datetime.date(int(year), int(month), int(day))
         except ValueError:
             return "최근"
-        if 1 <= month_int <= 12 and 1 <= day_int <= 31:
-            return f"{year_int}년 {month_int}월 {day_int}일"
+        return f"{parsed.year}년 {parsed.month}월 {parsed.day}일"
     return "최근"
 
 
