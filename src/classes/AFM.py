@@ -96,6 +96,8 @@ class AffiliateMarketing:
         This method will be used to scrape the product
         information from the affiliate link.
         """
+        if self.browser is None:
+            raise RuntimeError("AffiliateMarketing browser is not initialized.")
         # Open the affiliate link
         self.browser.get(self.affiliate_link)
 
@@ -167,6 +169,9 @@ class AffiliateMarketing:
             where (str): The platform where the pitch will be shared.
         """
         if where == "twitter":
+            pitch = getattr(self, "pitch", None)
+            if not isinstance(pitch, str) or not pitch.strip():
+                raise RuntimeError("No pitch has been generated yet; call generate_pitch() first.")
             # Close our own browser before opening another Firefox instance with the same profile
             self.quit()
 
@@ -178,7 +183,7 @@ class AffiliateMarketing:
             )
             try:
                 # Share the pitch
-                twitter.post(self.pitch)
+                twitter.post(pitch)
             finally:
                 try:
                     twitter_browser = getattr(twitter, "browser", None)

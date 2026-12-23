@@ -6,8 +6,14 @@ Set-Location $RepoRoot
 
 $Python = Join-Path $RepoRoot ".\venv\Scripts\python.exe"
 if (-not (Test-Path $Python)) {
-    Write-Error "Python venv not found: $Python. Run scripts/setup_local_windows.ps1 first."
-    exit 1
+    $AltPython = Join-Path $RepoRoot ".\.venv\Scripts\python.exe"
+    if (Test-Path $AltPython) {
+        $Python = $AltPython
+    }
+    else {
+        Write-Error "Python venv not found: $Python. Run scripts/setup_local_windows.ps1 first."
+        exit 1
+    }
 }
 
 if (-not $env:SHORTS_JOB_VISIBILITY) {

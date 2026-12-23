@@ -46,6 +46,10 @@ class PostBridge:
         session: Optional[requests.Session] = None,
         max_retries: int = 3,
     ) -> None:
+        if not isinstance(api_key, str) or not api_key.strip() or any(ch in api_key for ch in ("\r", "\n")):
+            raise ValueError("Post Bridge api_key must be a non-empty single-line string.")
+        if isinstance(max_retries, bool):
+            raise ValueError("max_retries must be a positive integer.")
         self._owns_session = session is None
         if session is None:
             self._session = requests.Session()
@@ -53,10 +57,10 @@ class PostBridge:
         else:
             self._session = session
         self._headers = {
-            "Authorization": f"Bearer {api_key}",
+            "Authorization": f"Bearer {api_key.strip()}",
             "Content-Type": "application/json",
         }
-        self._max_retries = max_retries
+        self._max_retries = max(1, int(max_retries))
 
     def close(self) -> None:
         if self._owns_session and self._session is not None:
@@ -204,13 +208,13 @@ class PostBridge:
         media_id = upload_response.get("media_id")
         upload_url = upload_response.get("upload_url")
 
-        if not media_id or not upload_url:
+        if not media_id or not isinstance(upload_url, str) or not upload_url.strip():
             raise PostBridgeClientError(
-                "Post Bridge did not return a media_id and upload_url."
+                "Post Bridge did not return a valid media_id and upload_url."
             )
 
         with open(file_path, "rb") as media_file:
-            self._request(
+            put_response = self._request(
                 "PUT",
                 upload_url,
                 data=media_file,
@@ -220,6 +224,7 @@ class PostBridge:
                 use_default_headers=False,
                 pin_public_dns=True,
             )
+            _safe_close(put_response)
 
         return media_id
 
@@ -273,14 +278,16 @@ class PostBridge:
 
     def _request_json(self, method: str, url: str, **kwargs) -> dict:
         response = self._request(method, url, **kwargs)
-
         try:
-            response_json = response.json()
-        except ValueError as exc:
-            raise PostBridgeClientError(
-                "Post Bridge returned a non-JSON response.",
-                status_code=response.status_code,
-            ) from exc
+            try:
+                response_json = response.json()
+            except ValueError as exc:
+                raise PostBridgeClientError(
+                    "Post Bridge returned a non-JSON response.",
+                    status_code=response.status_code,
+                ) from exc
+        finally:
+            _safe_close(response)
 
         if not isinstance(response_json, dict):
             return {"data": response_json}

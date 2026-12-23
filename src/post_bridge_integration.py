@@ -170,7 +170,7 @@ def maybe_crosspost_youtube_short(
         )
         return None
 
-    if not os.path.exists(video_path):
+    if not video_path or not os.path.isfile(video_path):
         warning(f"Cannot cross-post because the video file was not found: {video_path}")
         return False
 
@@ -230,8 +230,10 @@ def maybe_crosspost_youtube_short(
             )
 
         success(f"Cross-posted via Post Bridge (post ID: {result.get('id', 'unknown')}).")
-        for warning_message in (result.get("warnings") or []):
-            warning(f"Post Bridge warning: {warning_message}")
+        raw_warnings = result.get("warnings")
+        if isinstance(raw_warnings, list):
+            for warning_message in raw_warnings:
+                warning(f"Post Bridge warning: {warning_message}")
         return True
     except PostBridgeClientError as exc:
         warning(f"Post Bridge cross-post failed: {exc}")

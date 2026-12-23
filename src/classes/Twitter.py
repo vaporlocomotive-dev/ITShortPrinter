@@ -81,7 +81,9 @@ class Twitter:
         Returns:
             None
         """
-        bot: webdriver.Firefox = self.browser
+        bot: webdriver.Firefox | None = getattr(self, "browser", None)
+        if bot is None:
+            raise RuntimeError("Twitter browser is not initialized.")
         verbose: bool = get_verbose()
 
         bot.get("https://x.com/compose/post")
@@ -187,7 +189,7 @@ class Twitter:
         self.get_posts()
         cache_path = get_twitter_cache_path()
 
-        previous_json = _read_json_dict(cache_path)
+        previous_json = _read_json_dict(cache_path, raise_on_os_error=True)
         accounts = previous_json.get("accounts")
         if not isinstance(accounts, list):
             accounts = []
@@ -245,6 +247,7 @@ class Twitter:
         if get_verbose():
             info(f"Length of post: {len(completion)}")
         if len(completion) >= 260:
-            return completion[:257].rsplit(" ", 1)[0] + "..."
+            truncated = completion[:257].rsplit(" ", 1)[0].strip() or completion[:257].strip()
+            return truncated + "..."
 
         return completion

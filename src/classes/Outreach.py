@@ -100,9 +100,17 @@ class Outreach:
             max_bytes=DEFAULT_MAX_ARCHIVE_BYTES,
             requester=requests.get,
         )
-        r.raise_for_status()
-        with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
-            safe_extract_zip(zf, Path.cwd())
+        try:
+            r.raise_for_status()
+            with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
+                safe_extract_zip(zf, Path.cwd())
+        finally:
+            close_fn = getattr(r, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
     def build_scraper(self) -> None:
         """
@@ -171,7 +179,11 @@ class Outreach:
             raise TypeError(f"Expected args to be str, list, or tuple, got {type(args).__name__}")
         command = [os.path.join(os.getcwd(), binary_name)] + arg_list
         try:
-            scraper_process = subprocess.run(command, timeout=float(timeout))
+            scraper_process = subprocess.run(
+                command,
+                stdin=subprocess.DEVNULL,
+                timeout=float(timeout),
+            )
 
             if scraper_process.returncode == 0:
                 print(colored("=> Scraper finished successfully.", "green"))
