@@ -264,14 +264,14 @@ PERFORMANCE_RUNTIME_WEIGHTS_PATH = ROOT_DIR / "data" / "youtube_weekly_feedback.
 
 
 def _text(article: dict) -> str:
-    return f"{article.get('title', '')} {article.get('raw_excerpt', '')}".lower()
+    return f"{article.get('title') or ''} {article.get('raw_excerpt') or ''}".lower()
 
 
 def _contains_any(text: str, terms: Iterable[str]) -> bool:
     for term in terms:
         term_lower = str(term).lower()
         if not term_lower:
-            return True
+            continue
         pattern = _term_pattern(term_lower)
         if pattern is None:
             if term_lower in text:
@@ -862,21 +862,37 @@ def load_performance_weights(
     return data
 
 
-def learned_performance_weight_bonus(bucket: str, audience_fit: str, angle: dict, weights: dict | None = None) -> int:
+def learned_performance_weight_bonus(bucket: str, audience_fit: str, angle: dict | None, weights: dict | None = None) -> int:
     weights = weights if weights is not None else load_performance_weights()
-    if not weights:
+    if not isinstance(weights, dict) or not weights:
         return 0
+    angle_type = angle.get("angle_type", "") if isinstance(angle, dict) else ""
     bonus = 0
     for section, key in (
         ("topic_buckets", bucket),
         ("runtime_topic_bonuses", bucket),
         ("audience_fit", audience_fit),
-        ("angles", angle.get("angle_type", "")),
+        ("angles", angle_type),
     ):
-        value = (weights.get(section) or {}).get(key, 0)
+        section_map = weights.get(section)
+        if not isinstance(section_map, dict):
+            continue
+        value = section_map.get(key, 0)
         if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
             bonus += int(round(value))
     return max(-8, min(bonus, 8))
+
+
+def _safe_score_int(value: object) -> int:
+    if isinstance(value, bool) or value is None:
+        return 0
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return 0
+    if not math.isfinite(numeric):
+        return 0
+    return int(numeric)
 
 
 def _ranking_key(item: dict) -> tuple[int, int]:
@@ -889,7 +905,7 @@ def _ranking_key(item: dict) -> tuple[int, int]:
         text, ("두께", "thickness", "hinge", "힌지", "판매 시작", "sale starts", "출시 일정")
     )
     band = 2 if is_rumor else (0 if strategic_production or concrete_foldable else 1)
-    return band, -int(item.get("shorts_score", 0) or 0)
+    return band, -_safe_score_int(item.get("shorts_score", 0))
 
 
 def select_portfolio_articles(articles: Iterable[dict], count: int = 5) -> list[dict]:
@@ -939,11 +955,15 @@ def select_portfolio_articles(articles: Iterable[dict], count: int = 5) -> list[
 
 
 def content_id(article: dict) -> str:
-    raw = article.get("canonical_url") or article.get("url") or f"{article.get('source_id', '')}:{article.get('title', '')}:{article.get('published_at', '')}"
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    raw = (
+        article.get("canonical_url")
+        or article.get("url")
+        or f"{article.get('source_id') or ''}:{article.get('title') or ''}:{article.get('published_at') or ''}"
+    )
+    return hashlib.sha256(str(raw).encode("utf-8")).hexdigest()
 
 
-def score_article(article: dict) -> dict:
+def score_article(article: dict, *, weights: dict | None = None) -> dict:
     text = _text(article)
     source_tier = article.get("source_tier", "news_secondary")
     brands = extract_brands(text)
@@ -970,10 +990,10 @@ def score_article(article: dict) -> dict:
     strategic_score = strategic_importance_score(text, event_type, brands, technologies)
     angle = determine_shorts_angle(text, event_type, brands, technologies, audience_fit)
     bucket = topic_bucket(text, technologies, angle)
-    learned_bonus = learned_performance_weight_bonus(bucket, audience_fit, angle)
+    learned_bonus = learned_performance_weight_bonus(bucket, audience_fit, angle, weights=weights)
     retention_penalty = low_retention_format_penalty(text)
     enterprise_penalty = enterprise_product_penalty(text, event_type, technologies)
-    raw_text = f"{article.get('title', '')} {article.get('raw_excerpt', '')}"
+    raw_text = f"{article.get('title') or ''} {article.get('raw_excerpt') or ''}"
     quirky_bonus = quirky_overtech_bonus(raw_text, event_type)
     unconfirmed_penalty = rumor_penalty(event_type, source_tier)
     evidence_bonus, evidence_reasons = engagement_evidence_bonus(text, event_type, source_tier)
@@ -1076,7 +1096,12 @@ def score_article(article: dict) -> dict:
 
 
 def rank_articles(articles: Iterable[dict]) -> list[dict]:
+    weights = load_performance_weights()
     return sorted(
-        (score_article(article) for article in articles if not is_channel_scope_excluded(article)),
+        (
+            score_article(article, weights=weights)
+            for article in articles
+            if not is_channel_scope_excluded(article)
+        ),
         key=_ranking_key,
     )

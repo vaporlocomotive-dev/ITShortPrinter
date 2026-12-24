@@ -7,19 +7,22 @@ from project_paths import project_root
 from youtube_api_batch_upload import upload_manifest_with_api
 
 ROOT = project_root()
-MANIFEST = Path(
-    os.environ.get(
-        "UPLOAD_SOURCE_MANIFEST",
-        str(ROOT / ".mp" / "batch_top5" / "manifest.json"),
-    )
+
+
+def _env_path(name: str, default: Path) -> Path:
+    raw = (os.environ.get(name) or "").strip()
+    return Path(raw) if raw else default
+
+
+MANIFEST = _env_path(
+    "UPLOAD_SOURCE_MANIFEST",
+    ROOT / ".mp" / "batch_top5" / "manifest.json",
 )
-UPLOAD_MANIFEST = Path(
-    os.environ.get(
-        "UPLOAD_OUTPUT_MANIFEST",
-        str(MANIFEST.parent / "upload_manifest.json"),
-    )
+UPLOAD_MANIFEST = _env_path(
+    "UPLOAD_OUTPUT_MANIFEST",
+    MANIFEST.parent / "upload_manifest.json",
 )
-SCREEN_DIR = Path(os.environ.get("UPLOAD_SCREEN_DIR", str(MANIFEST.parent / "upload_screens")))
+SCREEN_DIR = _env_path("UPLOAD_SCREEN_DIR", MANIFEST.parent / "upload_screens")
 
 # START_RANK and END_RANK are read by youtube_api_batch_upload for partial batch uploads.
 VISIBILITY = "unlisted"
@@ -40,6 +43,8 @@ def _env_flag(name: str, default: bool = False) -> bool:
 
 
 def main() -> list[dict]:
+    if MANIFEST.resolve() == UPLOAD_MANIFEST.resolve():
+        raise SystemExit("UPLOAD_OUTPUT_MANIFEST must not overwrite UPLOAD_SOURCE_MANIFEST")
     SCREEN_DIR.mkdir(parents=True, exist_ok=True)
     return upload_manifest_with_api(
         source_manifest=MANIFEST,
