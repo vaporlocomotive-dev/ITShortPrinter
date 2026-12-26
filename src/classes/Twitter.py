@@ -2,9 +2,10 @@ import re
 import sys
 import time
 import os
-import json
+import uuid
 
 from cache import *
+from cache import _read_json_dict, _write_json_atomic
 from config import *
 from status import *
 from llm_provider import generate_text
@@ -80,7 +81,9 @@ class Twitter:
         Returns:
             None
         """
-        bot: webdriver.Firefox = self.browser
+        bot: webdriver.Firefox | None = getattr(self, "browser", None)
+        if bot is None:
+            raise RuntimeError("Twitter browser is not initialized.")
         verbose: bool = get_verbose()
 
         bot.get("https://x.com/compose/post")
@@ -91,7 +94,7 @@ class Twitter:
         print(colored(" => Posting to Twitter:", "blue"), post_content[:30] + "...")
         body = post_content
 
-        text_box = None
+        typed = False
         text_box_selectors = [
             (By.CSS_SELECTOR, "div[data-testid='tweetTextarea_0'][role='textbox']"),
             (By.XPATH, "//div[@data-testid='tweetTextarea_0']//div[@role='textbox']"),
@@ -103,17 +106,17 @@ class Twitter:
                 text_box = self.wait.until(EC.element_to_be_clickable(selector))
                 text_box.click()
                 text_box.send_keys(body)
+                typed = True
                 break
             except Exception:
                 continue
 
-        if text_box is None:
+        if not typed:
             raise RuntimeError(
                 "Could not find tweet text box. Ensure you are logged into X in this Firefox profile."
             )
 
-
-        post_button = None
+        clicked = False
         post_button_selectors = [
             (By.XPATH, "//button[@data-testid='tweetButtonInline']"),
             (By.XPATH, "//button[@data-testid='tweetButton']"),
@@ -124,11 +127,12 @@ class Twitter:
             try:
                 post_button = self.wait.until(EC.element_to_be_clickable(selector))
                 post_button.click()
+                clicked = True
                 break
             except Exception:
                 continue
 
-        if post_button is None:
+        if not clicked:
             raise RuntimeError("Could not find the Post button on X compose screen.")
 
         if verbose:
@@ -147,25 +151,27 @@ class Twitter:
         Returns:
             posts (List[dict]): The posts
         """
-        if not os.path.exists(get_twitter_cache_path()):
+        cache_path = get_twitter_cache_path()
+        cache_dir = os.path.dirname(cache_path)
+        if cache_dir:
+            os.makedirs(cache_dir, exist_ok=True)
+        if not os.path.exists(cache_path):
             # Create the cache file
-            with open(get_twitter_cache_path(), "w") as file:
-                json.dump({"accounts": []}, file, indent=4)
+            _write_json_atomic(cache_path, {"accounts": []})
+            return []
 
-        with open(get_twitter_cache_path(), "r") as file:
-            parsed = json.load(file)
-
-            # Find our account
-            accounts = parsed["accounts"]
-            for account in accounts:
-                if account["id"] == self.account_uuid:
-                    posts = account["posts"]
-
-                    if posts is None:
-                        return []
-
-                    # Return the posts
-                    return posts
+        parsed = _read_json_dict(cache_path)
+        accounts = parsed.get("accounts", [])
+        if not isinstance(accounts, list):
+            return []
+        for account in accounts:
+            if not isinstance(account, dict):
+                continue
+            if account.get("id") == self.account_uuid:
+                posts = account.get("posts")
+                if not isinstance(posts, list):
+                    return []
+                return posts
 
         return []
 
@@ -179,21 +185,42 @@ class Twitter:
         Returns:
             None
         """
-        posts = self.get_posts()
-        posts.append(post)
+        # Ensure cache directory and file exist
+        self.get_posts()
+        cache_path = get_twitter_cache_path()
 
-        with open(get_twitter_cache_path(), "r") as file:
-            previous_json = json.loads(file.read())
+        previous_json = _read_json_dict(cache_path, raise_on_os_error=True)
+        accounts = previous_json.get("accounts")
+        if not isinstance(accounts, list):
+            accounts = []
+            previous_json["accounts"] = accounts
 
-            # Find our account
-            accounts = previous_json["accounts"]
-            for account in accounts:
-                if account["id"] == self.account_uuid:
-                    account["posts"].append(post)
+        # Find our account
+        found = False
+        for account in accounts:
+            if not isinstance(account, dict):
+                continue
+            if account.get("id") == self.account_uuid:
+                posts = account.get("posts")
+                if not isinstance(posts, list):
+                    posts = []
+                    account["posts"] = posts
+                posts.append(post)
+                found = True
+                break
 
-            # Commit changes
-            with open(get_twitter_cache_path(), "w") as f:
-                f.write(json.dumps(previous_json))
+        if not found:
+            accounts.append({"id": self.account_uuid, "posts": [post]})
+
+        # Commit changes atomically after the read handle is closed
+        _write_json_atomic(cache_path, previous_json)
+
+    def quit(self) -> None:
+        """Quit the Firefox browser safely."""
+        if getattr(self, "browser", None) is not None:
+            browser = self.browser
+            self.browser = None
+            browser.quit()
 
     def generate_post(self) -> str:
         """
@@ -220,6 +247,7 @@ class Twitter:
         if get_verbose():
             info(f"Length of post: {len(completion)}")
         if len(completion) >= 260:
-            return completion[:257].rsplit(" ", 1)[0] + "..."
+            truncated = completion[:257].rsplit(" ", 1)[0].strip() or completion[:257].strip()
+            return truncated + "..."
 
         return completion

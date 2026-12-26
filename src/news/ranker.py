@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Iterable
 
@@ -71,7 +73,7 @@ BRANDS = {
     "Garmin": ["garmin", "가민"],
     "Fitbit": ["fitbit", "핏빗"],
     "Huawei": ["huawei", "watch gt", "화웨이"],
-    "OpenAI": ["openai", "chatgpt", "gpt-", "gpt ", "sora"],
+    "OpenAI": ["openai", "chatgpt", "gpt", "sora"],
     "Anthropic": ["anthropic", "claude", "클로드"],
     "Google": ["google", "gemini", "제미나이"],
 }
@@ -79,7 +81,7 @@ BRANDS = {
 TECHNOLOGIES = {
     "battery": ["battery", "배터리", "charging", "충전", "silicon-carbon", "solid-state", "mAh", "Wh/kg"],
     "display": ["display", "oled", "ltpo", "microled", "mini led", "foldable", "폴더블", "디스플레이", "올레드", "nits", "pwm"],
-    "wifi": ["wi-fi", "wifi", "wi-fi 7", "wi-fi 8", "6ghz", "802.11", "mlo", "afc"],
+    "wifi": ["wi-fi", "wifi", "wi-fi 7", "wi-fi 8", "6ghz", "802.11", "802.11ax", "802.11be", "802.11ac", "802.11n", "mlo", "afc"],
     "bluetooth": ["bluetooth", "le audio", "auracast", "lc3", "bluetooth 6"],
     "chipset": ["chip", "chipset", "soc", "processor", "npu", "snapdragon", "exynos", "dimensity", "apple silicon", "semiconductor", "반도체", "hbm", "파운드리", "후공정", "tc본더", "본더", "공급망"],
     "cpu": ["cpu", "processor", "core ultra", "ryzen", "xeon", "epyc", "threadripper", "인텔", "라이젠", "프로세서"],
@@ -94,8 +96,11 @@ LAUNCH_TERMS = ["launch", "launches", "launched", "unveil", "unveils", "unveiled
 PRICE_AVAILABILITY_TERMS = ["availability", "available", "price", "prices", "deal", "deals", "discount", "sale", "price cut", "가격", "판매", "할인"]
 SOFTWARE_UPDATE_TERMS = ["software update", "firmware", "app", "apps", "ios", "ipados", "watchos", "macos", "android update", "one ui", "hyperos", "업데이트", "앱"]
 RUMOR_TERMS = [
-    "rumor", "leak", "leaked", "suggests", "claim", "may", "alleged", "possible",
-    "expected", "reportedly", "could", "might", "forecast",
+    "rumor", "rumors", "rumored", "leak", "leaks", "leaked",
+    "suggest", "suggests", "suggested", "claim", "claims", "claimed",
+    "may", "allege", "alleges", "alleged", "possible",
+    "expect", "expects", "expected", "reportedly", "could", "might",
+    "forecast", "forecasts", "forecasted",
     "루머", "유출", "가능성", "예상", "전망", "관측", "추정", "미확인",
 ]
 RESEARCH_TERMS = ["research", "study", "prototype", "concept", "begins", "early", "연구", "개념"]
@@ -116,7 +121,7 @@ PERFORMANCE_TOPIC_TERMS = [
     "스마트폰", "폰", "아이폰", "갤럭시", "폴더블", "폴드", "플립",
 ]
 AI_SERVICE_SOLUTION_TERMS = [
-    "openai", "chatgpt", "gpt-", "gpt ", "anthropic", "claude", "클로드", "google gemini", "gemini", "제미나이",
+    "openai", "chatgpt", "gpt", "anthropic", "claude", "클로드", "google gemini", "gemini", "제미나이",
     "ai 서비스", "ai 솔루션",
 ]
 AI_MODEL_RELEASE_TERMS = [
@@ -144,9 +149,9 @@ HARD_EXCLUSION_TERMS = [
     "etf trading", "etf investing", "bond investing", "bond investment", "insurance",
     "금융", "금융 상품", "금융상품", "은행", "대출", "금리", "신용카드", "체크카드", "제휴카드", "제휴 카드",
     "삼성카드", "롯데카드", "현대카드", "카드 결제", "카드 혜택", "카드 발급", "결제 카드",
-    "주식", "주가", "증권", "채권", "투자 서비스", "투자 플랫폼", "투자 앱", "투자 상품", "트레이딩", "자산운용", "할부 금융",
+    "주식", "증권", "채권", "투자 서비스", "투자 플랫폼", "투자 앱", "투자 상품", "트레이딩", "자산운용", "할부 금융",
     "real estate", "home sale", "housing market", "property listing", "property development", "realtor", "mortgage rate",
-    "부동산", "아파트 분양", "주택 매매", "오피스텔", "상가", "재개발", "전세", "월세",
+    "부동산", "아파트 분양", "주택 매매", "오피스텔", "재개발", "월세",
     "food", "restaurant", "recipe", "food review", "cooking", "맛집", "레시피", "요리", "신메뉴", "음식",
     "푸드", "식품", "외식", "디저트", "김밥",
 ]
@@ -259,17 +264,87 @@ PERFORMANCE_RUNTIME_WEIGHTS_PATH = ROOT_DIR / "data" / "youtube_weekly_feedback.
 
 
 def _text(article: dict) -> str:
-    return f"{article.get('title', '')} {article.get('raw_excerpt', '')}".lower()
+    return f"{article.get('title') or ''} {article.get('raw_excerpt') or ''}".lower()
 
 
 def _contains_any(text: str, terms: Iterable[str]) -> bool:
-    return any(term.lower() in text for term in terms)
+    for term in terms:
+        term_lower = str(term).lower()
+        if not term_lower:
+            continue
+        pattern = _term_pattern(term_lower)
+        if pattern is None:
+            if term_lower in text:
+                return True
+        elif pattern.search(text):
+            return True
+    return False
+
+
+def _is_ascii_alnum(value: str) -> bool:
+    return ("a" <= value <= "z") or ("0" <= value <= "9")
+
+
+_EXACT_ASCII_TERMS = frozenset(
+    {"top", "cli", "vs", "ai", "may", "ios", "macos", "ipados", "watchos"}
+)
+
+
+@lru_cache(maxsize=2048)
+def _term_pattern(term_lower: str) -> re.Pattern[str] | None:
+    if not term_lower:
+        return None
+    left = r"(?<![a-z0-9])" if _is_ascii_alnum(term_lower[0]) else ""
+    right = ""
+    if _is_ascii_alnum(term_lower[-1]):
+        if "a" <= term_lower[-1] <= "z":
+            stripped = term_lower.strip()
+            if stripped in _EXACT_ASCII_TERMS or (len(stripped) < 3 and stripped != "pc"):
+                right = r"(?![a-z])"
+            elif (
+                len(stripped) >= 4
+                and stripped.endswith("y")
+                and "a" <= stripped[-2] <= "z"
+                and stripped[-2] not in "aeiou"
+                and stripped not in _EXACT_ASCII_TERMS
+            ):
+                return re.compile(
+                    f"{left}{re.escape(term_lower[:-1])}(?:y|ies)(?![a-z])"
+                )
+            else:
+                right = r"(?:e?s)?(?![a-z])"
+        else:
+            right = r"(?![a-z0-9])"
+    if not left and not right:
+        return None
+    return re.compile(f"{left}{re.escape(term_lower)}{right}")
+
+
+_CALENDAR_MAY_RE = re.compile(
+    r"\bMay\s*\d{1,2}(?:st|nd|rd|th)?\b"
+    r"|\bMay\s*20\d{2}\b"
+    r"|\b\d{1,2}\s*May\b"
+    r"|(?i:\b(?:in|on|by|from|until|since|early|mid|late|this|next|last))\s+May\b"
+)
+_CONTEXT_HARD_EXCLUSION_RE = re.compile(
+    r"(?<!전)전세(?!계)|(?<![가예인향])상가(?!격|능)|(?<!외)주가(?!공)"
+)
+
+
+def _raw_speculation_text(article_or_text: dict | str) -> str:
+    if isinstance(article_or_text, dict):
+        return " ".join(
+            str(article_or_text.get(key, "") or "")
+            for key in ("title", "raw_excerpt", "summary")
+        )
+    return str(article_or_text or "")
 
 
 def is_speculative(article_or_text: dict | str, *, allow_structured_confirmation: bool = True) -> bool:
     """Apply the shared speculation policy to text or a structured article."""
     article = article_or_text if isinstance(article_or_text, dict) else {}
-    text = _text(article) if article else str(article_or_text or "").lower()
+    raw_text = _raw_speculation_text(article_or_text)
+    text = _CALENDAR_MAY_RE.sub(" ", raw_text).lower()
     status = str(article.get("rumor_status") or "").lower()
     event_type = str(article.get("event_type") or "").lower()
     source_tier = str(article.get("source_tier") or "").lower()
@@ -283,7 +358,7 @@ def is_speculative(article_or_text: dict | str, *, allow_structured_confirmation
     english_terms = [term for term in RUMOR_TERMS if term.isascii()]
     korean_terms = [term for term in RUMOR_TERMS if not term.isascii()]
     wording_is_speculative = bool(
-        re.search(rf"(?<![a-z0-9])(?:{'|'.join(map(re.escape, english_terms))})(?![a-z0-9])", text)
+        _contains_any(text, english_terms)
         or _contains_any(text, korean_terms)
     )
     if not wording_is_speculative:
@@ -310,10 +385,12 @@ def is_channel_scope_excluded(article_or_text: dict | str) -> bool:
     # forms cannot bypass the same exclusions as their spaced equivalents.
     normalized_text = re.sub(r"[^0-9a-z가-힣]+", " ", text).strip()
     finance_text = normalized_text.replace("주식회사", "")
-    finance_text = re.sub(r"그래픽\s*카드사", "그래픽카드회사", finance_text)
+    finance_text = re.sub(r"(그래픽|메모리|가속|네트워크)\s*카드사", r"\1카드회사", finance_text)
     if _contains_any(finance_text, HARD_EXCLUSION_TERMS):
         return True
     if re.search(r"(?<!그래픽)(?<!메모리)(?<!가속)(?<!네트워크)카드사", finance_text):
+        return True
+    if _CONTEXT_HARD_EXCLUSION_RE.search(finance_text):
         return True
     # Real-estate headlines often insert project/technology wording between the
     # property type and sale term (for example, "아파트 AI 분양").
@@ -326,10 +403,12 @@ def _contains_brand_alias(text: str, term: str) -> bool:
     # need boundaries so generic words like "programming" do not match "ROG".
     if any("가" <= ch <= "힣" for ch in term):
         return term in text
-    return re.search(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])", text) is not None
+    right = r"(?![a-z])" if term == "gpt" else r"(?![a-z0-9])"
+    return re.search(rf"(?<![a-z0-9]){re.escape(term)}{right}", text) is not None
 
 
 def extract_brands(text: str) -> list[str]:
+    text = str(text or "").lower()
     return [brand for brand, terms in BRANDS.items() if any(_contains_brand_alias(text, term) for term in terms)]
 
 
@@ -339,7 +418,12 @@ def extract_technologies(text: str) -> list[str]:
 
 def classify_event(article: dict, text: str) -> str:
     tier = article.get("source_tier", "news_secondary")
-    if tier == "rumor_leak" or is_speculative({**article, "title": text, "raw_excerpt": ""}):
+    speculative_target = (
+        article
+        if any(article.get(key) for key in ("title", "raw_excerpt", "summary"))
+        else {**article, "title": text, "raw_excerpt": ""}
+    )
+    if tier == "rumor_leak" or is_speculative(speculative_target):
         return "rumor_leak"
     if _contains_any(text, CERTIFICATION_TERMS):
         return "certification"
@@ -529,9 +613,10 @@ def quirky_overtech_bonus(text: str, event_type: str) -> int:
 
     Capped so a single story doesn't dominate the entire queue.
     """
-    text = text.lower() if text else ""
-    if is_speculative({"title": text, "event_type": event_type}):
+    raw_text = text or ""
+    if is_speculative({"title": raw_text, "event_type": event_type}):
         return 0
+    text = raw_text.lower()
     if not _contains_any(text, QUIRKY_OVERTECH_TERMS):
         return 0
     bonus = 8
@@ -635,6 +720,11 @@ def classify_audience_fit(text: str, technologies: list[str] | None = None) -> s
             return "consumer"
         return "prosumer"
     if technologies:
+        enterprise_hardware_terms = [
+            term for term in ENTERPRISE_PRODUCT_TERMS if term != "office"
+        ] + ["for office", "office use"]
+        if _contains_any(text, enterprise_hardware_terms):
+            return "business_user"
         return "consumer"
     if _contains_any(text, RESEARCH_TERMS):
         return "researcher"
@@ -761,30 +851,48 @@ def load_performance_weights(
         multipliers = runtime.get("runtime_weights", {}) if isinstance(runtime, dict) else {}
         if isinstance(multipliers, dict):
             data["runtime_topic_bonuses"] = {
-                str(bucket): max(-3, min(3, int(round((float(multiplier) - 1.0) * 20))))
+                str(bucket): max(-3, min(3, int(round((max(0.0, min(2.0, float(multiplier))) - 1.0) * 20))))
                 for bucket, multiplier in multipliers.items()
                 if isinstance(multiplier, (int, float))
+                and not isinstance(multiplier, bool)
+                and math.isfinite(multiplier)
             }
-    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+    except (OSError, ValueError, TypeError, OverflowError, json.JSONDecodeError):
         pass
     return data
 
 
-def learned_performance_weight_bonus(bucket: str, audience_fit: str, angle: dict, weights: dict | None = None) -> int:
+def learned_performance_weight_bonus(bucket: str, audience_fit: str, angle: dict | None, weights: dict | None = None) -> int:
     weights = weights if weights is not None else load_performance_weights()
-    if not weights:
+    if not isinstance(weights, dict) or not weights:
         return 0
+    angle_type = angle.get("angle_type", "") if isinstance(angle, dict) else ""
     bonus = 0
     for section, key in (
         ("topic_buckets", bucket),
         ("runtime_topic_bonuses", bucket),
         ("audience_fit", audience_fit),
-        ("angles", angle.get("angle_type", "")),
+        ("angles", angle_type),
     ):
-        value = (weights.get(section) or {}).get(key, 0)
-        if isinstance(value, (int, float)):
+        section_map = weights.get(section)
+        if not isinstance(section_map, dict):
+            continue
+        value = section_map.get(key, 0)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
             bonus += int(round(value))
     return max(-8, min(bonus, 8))
+
+
+def _safe_score_int(value: object) -> int:
+    if isinstance(value, bool) or value is None:
+        return 0
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return 0
+    if not math.isfinite(numeric):
+        return 0
+    return int(numeric)
 
 
 def _ranking_key(item: dict) -> tuple[int, int]:
@@ -797,11 +905,13 @@ def _ranking_key(item: dict) -> tuple[int, int]:
         text, ("두께", "thickness", "hinge", "힌지", "판매 시작", "sale starts", "출시 일정")
     )
     band = 2 if is_rumor else (0 if strategic_production or concrete_foldable else 1)
-    return band, -int(item.get("shorts_score", 0) or 0)
+    return band, -_safe_score_int(item.get("shorts_score", 0))
 
 
 def select_portfolio_articles(articles: Iterable[dict], count: int = 5) -> list[dict]:
     """Select a diversified Shorts batch instead of simply taking the top N."""
+    if count <= 0:
+        return []
     ranked = sorted(articles, key=_ranking_key)
     if count == 1:
         return ranked[:1]
@@ -825,24 +935,35 @@ def select_portfolio_articles(articles: Iterable[dict], count: int = 5) -> list[
         selected_ids.add(key)
         return len(selected) >= count
 
+    confirmed = [item for item in ranked if not is_speculative(item)]
+    speculative = [item for item in ranked if is_speculative(item)]
+
     for bucket in preferred_buckets:
-        for item in ranked:
-            if item.get("topic_bucket") == bucket and add(item):
-                return selected
+        for item in confirmed:
             if item.get("topic_bucket") == bucket:
+                if add(item):
+                    return selected
                 break
-    for item in ranked:
+    for item in confirmed:
         if add(item):
             return selected
+    if len(selected) < count:
+        for item in speculative:
+            if add(item):
+                return selected
     return selected
 
 
 def content_id(article: dict) -> str:
-    raw = article.get("canonical_url") or article.get("url") or f"{article.get('source_id', '')}:{article.get('title', '')}:{article.get('published_at', '')}"
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    raw = (
+        article.get("canonical_url")
+        or article.get("url")
+        or f"{article.get('source_id') or ''}:{article.get('title') or ''}:{article.get('published_at') or ''}"
+    )
+    return hashlib.sha256(str(raw).encode("utf-8")).hexdigest()
 
 
-def score_article(article: dict) -> dict:
+def score_article(article: dict, *, weights: dict | None = None) -> dict:
     text = _text(article)
     source_tier = article.get("source_tier", "news_secondary")
     brands = extract_brands(text)
@@ -869,10 +990,11 @@ def score_article(article: dict) -> dict:
     strategic_score = strategic_importance_score(text, event_type, brands, technologies)
     angle = determine_shorts_angle(text, event_type, brands, technologies, audience_fit)
     bucket = topic_bucket(text, technologies, angle)
-    learned_bonus = learned_performance_weight_bonus(bucket, audience_fit, angle)
+    learned_bonus = learned_performance_weight_bonus(bucket, audience_fit, angle, weights=weights)
     retention_penalty = low_retention_format_penalty(text)
     enterprise_penalty = enterprise_product_penalty(text, event_type, technologies)
-    quirky_bonus = quirky_overtech_bonus(text, event_type)
+    raw_text = f"{article.get('title') or ''} {article.get('raw_excerpt') or ''}"
+    quirky_bonus = quirky_overtech_bonus(raw_text, event_type)
     unconfirmed_penalty = rumor_penalty(event_type, source_tier)
     evidence_bonus, evidence_reasons = engagement_evidence_bonus(text, event_type, source_tier)
     policy_bonus = strategy_priority_bonus(text, article)
@@ -974,7 +1096,12 @@ def score_article(article: dict) -> dict:
 
 
 def rank_articles(articles: Iterable[dict]) -> list[dict]:
+    weights = load_performance_weights()
     return sorted(
-        (score_article(article) for article in articles if not is_channel_scope_excluded(article)),
+        (
+            score_article(article, weights=weights)
+            for article in articles
+            if not is_channel_scope_excluded(article)
+        ),
         key=_ranking_key,
     )

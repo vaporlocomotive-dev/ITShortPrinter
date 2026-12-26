@@ -95,7 +95,10 @@ fi
 
 if [[ -f ".env.example" && ! -f ".env" ]]; then
   cp .env.example .env
+  chmod 600 .env
   echo "[setup] Created .env from .env.example"
+elif [[ -f ".env" ]]; then
+  chmod 600 .env
 fi
 
 ensure_compatible_venv
@@ -114,7 +117,11 @@ fi
 
 "$PYTHON_BIN" -m ensurepip --upgrade >/dev/null 2>&1 || true
 "$PYTHON_BIN" -m pip install --upgrade pip setuptools wheel
-"$PYTHON_BIN" -m pip install -r requirements.txt
+if [[ -f "requirements.lock" ]]; then
+  "$PYTHON_BIN" -m pip install -r requirements.lock
+else
+  "$PYTHON_BIN" -m pip install -r requirements.txt
+fi
 
 MAGICK_PATH="$(command -v magick || true)"
 if [[ -z "$MAGICK_PATH" ]]; then
@@ -122,14 +129,35 @@ if [[ -z "$MAGICK_PATH" ]]; then
 fi
 
 FIREFOX_PROFILE=""
+FIREFOX_PROFILE_ROOT=""
 if [[ -d "$HOME/Library/Application Support/Firefox/Profiles" ]]; then
-  FIREFOX_PROFILE="$(find "$HOME/Library/Application Support/Firefox/Profiles" -maxdepth 1 -type d -name "*default-release*" | head -n 1 || true)"
+  FIREFOX_PROFILE_ROOT="$HOME/Library/Application Support/Firefox/Profiles"
+elif [[ -d "$HOME/.mozilla/firefox" ]]; then
+  FIREFOX_PROFILE_ROOT="$HOME/.mozilla/firefox"
+fi
+if [[ -n "$FIREFOX_PROFILE_ROOT" ]]; then
+  FIREFOX_PROFILE="$(find "$FIREFOX_PROFILE_ROOT" -maxdepth 1 -type d -name "*default-release*" | head -n 1 || true)"
   if [[ -z "$FIREFOX_PROFILE" ]]; then
-    FIREFOX_PROFILE="$(find "$HOME/Library/Application Support/Firefox/Profiles" -maxdepth 1 -type d | tail -n +2 | head -n 1 || true)"
+    while IFS= read -r candidate; do
+      case "$(basename "$candidate")" in
+        "Crash Reports"|"Pending Pings") continue ;;
+      esac
+      if [[ -f "$candidate/prefs.js" || -f "$candidate/times.json" ]]; then
+        FIREFOX_PROFILE="$candidate"
+        break
+      fi
+    done < <(find "$FIREFOX_PROFILE_ROOT" -mindepth 1 -maxdepth 1 -type d | sort || true)
+  fi
+  if [[ -z "$FIREFOX_PROFILE" ]]; then
+    while IFS= read -r candidate; do
+      case "$(basename "$candidate")" in
+        "Crash Reports"|"Pending Pings") continue ;;
+      esac
+      FIREFOX_PROFILE="$candidate"
+      break
+    done < <(find "$FIREFOX_PROFILE_ROOT" -mindepth 1 -maxdepth 1 -type d | sort || true)
   fi
 fi
-
-OLLAMA_MODELS_JSON="$(curl -sS http://127.0.0.1:11434/api/tags || true)"
 
 MAGICK_PATH="$MAGICK_PATH" FIREFOX_PROFILE="$FIREFOX_PROFILE" "$PYTHON_BIN" - <<'PY'
 import json
@@ -162,12 +190,20 @@ firefox_profile = os.environ.get("FIREFOX_PROFILE", "")
 if firefox_profile and not cfg.get("firefox_profile"):
     cfg["firefox_profile"] = firefox_profile
 
-# Pick a reasonable installed Ollama model.
-ollama_model = cfg.get("ollama_model", "llama3.2:3b")
+# Pick a reasonable installed Ollama model only when missing or unavailable.
+ollama_model = str(cfg.get("ollama_model", "") or "").strip()
 installed = []
 try:
     out = subprocess.check_output(
-        ["curl", "-sS", "http://127.0.0.1:11434/api/tags"],
+        [
+            "curl",
+            "-sS",
+            "--connect-timeout",
+            "3",
+            "--max-time",
+            "5",
+            "http://127.0.0.1:11434/api/tags",
+        ],
         text=True,
     )
     payload = json.loads(out)
@@ -193,12 +229,27 @@ if installed:
     if selected is None:
         selected = installed[0]
 
-    if ollama_model not in installed or ollama_model != selected:
+    if not ollama_model or (
+        not ollama_model.lower().startswith("gemini")
+        and not ollama_model.lower().startswith("models/gemini")
+        and ollama_model not in installed
+    ):
         cfg["ollama_model"] = selected
 
-with open(cfg_path, "w", encoding="utf-8") as f:
-    json.dump(cfg, f, indent=2)
-    f.write("\n")
+tmp_cfg_path = f"{cfg_path}.{os.getpid()}.tmp"
+try:
+    with open(tmp_cfg_path, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_cfg_path, cfg_path)
+except Exception:
+    try:
+        os.unlink(tmp_cfg_path)
+    except OSError:
+        pass
+    raise
 
 print(f"[setup] Updated {cfg_path}")
 print(f"[setup] text_provider={cfg.get('text_provider')} model={cfg.get('ollama_model')}")

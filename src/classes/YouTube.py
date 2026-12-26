@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 from utils import *
 from cache import *
+from cache import _read_json_dict, _write_json_atomic
 from .Tts import TTS
 from llm_provider import generate_text
 from gemini_image import generate_gemini_image_bytes
@@ -121,7 +122,7 @@ class YouTube:
         existing_locks = [
             os.path.join(self._fp_profile_path, lock_name)
             for lock_name in ("parent.lock", "lock", ".parentlock")
-            if os.path.exists(os.path.join(self._fp_profile_path, lock_name))
+            if os.path.lexists(os.path.join(self._fp_profile_path, lock_name))
         ]
         if existing_locks:
             if os.environ.get("MONEYPRINTER_CLEAR_FIREFOX_LOCKS") == "1":
@@ -325,8 +326,8 @@ class YouTube:
                 "review_data": review_data,
                 "final_script": final_script,
             }
-            with open(path, "w", encoding="utf-8") as file:
-                json.dump(payload, file, ensure_ascii=False, indent=2)
+            # Write atomically so interrupted reviews do not leave partial artifacts.
+            _write_json_atomic(path, payload)
             if get_verbose():
                 print(colored(f"=> Saved script review: {path}", "green"))
         except Exception as exc:
@@ -386,11 +387,21 @@ class YouTube:
             return remove_forbidden_choice_questions(script, self.news_article)
 
         review_data = self._extract_json_object(review_response)
-        revised = review_data.get("revised_script", "") if review_data else ""
+        raw_revised = review_data.get("revised_script") if review_data else None
+        if isinstance(raw_revised, str):
+            revised = raw_revised
+        elif isinstance(raw_revised, list):
+            revised = " ".join(
+                item.strip() for item in raw_revised if isinstance(item, str) and item.strip()
+            )
+        else:
+            revised = ""
         final_script = self._clean_generated_korean_text(re.sub(r"\*", "", revised or script))
         if not final_script:
             final_script = script
-        final_script = remove_forbidden_choice_questions(final_script, self.news_article)
+        final_script = remove_forbidden_choice_questions(final_script, self.news_article).strip()
+        if not final_script:
+            final_script = remove_forbidden_choice_questions(script, self.news_article).strip()
         self._persist_script_review(script, review_response, review_data, final_script)
 
         score = review_data.get("score") if review_data else None
@@ -493,6 +504,14 @@ class YouTube:
 
         completion = self.review_script_with_local_ollama(completion)
 
+        if not completion or not str(completion).strip():
+            error("The generated script is empty after review/policy filtering.")
+            if _attempt >= _max_attempts:
+                raise RuntimeError(
+                    f"Generated script was empty after {_max_attempts} attempts."
+                )
+            return self.generate_script(_attempt=_attempt + 1, _max_attempts=_max_attempts)
+
         if len(completion) > 5000:
             if _attempt >= _max_attempts:
                 raise RuntimeError(
@@ -508,7 +527,7 @@ class YouTube:
 
         return completion
 
-    def generate_metadata(self) -> dict:
+    def generate_metadata(self, _attempt: int = 1, _max_attempts: int = 3) -> dict:
         """
         Generates Video metadata for the to-be-uploaded YouTube Short (Title, Description).
 
@@ -525,9 +544,13 @@ class YouTube:
         ))
 
         if len(title) > 110:
+            if _attempt >= _max_attempts:
+                raise RuntimeError(
+                    f"Generated Title exceeded 110 characters after {_max_attempts} attempts."
+                )
             if get_verbose():
-                warning("Generated Title is too long. Retrying...")
-            return self.generate_metadata()
+                warning(f"Generated Title is too long (attempt {_attempt}/{_max_attempts}). Retrying...")
+            return self.generate_metadata(_attempt=_attempt + 1, _max_attempts=_max_attempts)
 
         description = self._clean_generated_korean_text(self.generate_response(
             f"다음 쇼츠 대본을 바탕으로 유튜브 영상 설명을 반드시 한국어로만 작성해. 제품명과 브랜드명은 뉴스 이해에 필요한 경우만 최소한으로 유지해. 구독 유도는 허용하지만 저장 유도는 하지 마. 공식 광고처럼 보이는 과장 표현, 마크다운 굵게 표시, 목록 기호, 영어 섹션 제목은 쓰지 말고 자연스러운 한국어 설명문만 반환해. 대본: {self.script}"
@@ -616,8 +639,19 @@ class YouTube:
         if not isinstance(image_prompts, list):
             image_prompts = []
 
-        # Keep only string prompts to guard against unexpected nested shapes.
-        image_prompts = [str(p).strip() for p in image_prompts if str(p).strip()]
+        # Keep only string prompts (or {"prompt": str} dicts) to guard against
+        # None/empty containers being stringified into "None"/"{}".
+        cleaned_prompts = []
+        for item in image_prompts:
+            if isinstance(item, str):
+                prompt_text = item.strip()
+            elif isinstance(item, dict) and isinstance(item.get("prompt"), str):
+                prompt_text = item["prompt"].strip()
+            else:
+                continue
+            if prompt_text:
+                cleaned_prompts.append(prompt_text)
+        image_prompts = cleaned_prompts
 
         if not image_prompts:
             if _attempt >= _max_attempts:
@@ -803,11 +837,13 @@ class YouTube:
             path_to_wav (str): Path to generated audio (WAV Format).
         """
         path = os.path.join(ROOT_DIR, ".mp", str(uuid4()) + ".wav")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
 
-        # Keep common punctuation so TTS keeps natural pauses and numeric context.
-        self.script = re.sub(r"[^\w\s.,?!%~:;()가-힣-]", "", self.script)
+        # Keep common punctuation so TTS keeps natural pauses and numeric context,
+        # without mutating self.script so subtitles keep +, /, $, ₩, €, &, ·, etc.
+        tts_text = re.sub(r"[^\w\s.,?!%~:;()가-힣-]", "", str(getattr(self, "script", "") or ""))
 
-        tts_instance.synthesize(self.script, path)
+        tts_instance.synthesize(tts_text, path)
 
         self.tts_path = path
 
@@ -830,11 +866,7 @@ class YouTube:
         os.makedirs(os.path.dirname(cache), exist_ok=True)
 
         if os.path.exists(cache):
-            try:
-                with open(cache, "r", encoding="utf-8") as file:
-                    previous_json = json.loads(file.read() or "{}")
-            except json.JSONDecodeError:
-                previous_json = {}
+            previous_json = _read_json_dict(cache)
         else:
             previous_json = {}
 
@@ -868,8 +900,7 @@ class YouTube:
             account_data["videos"] = videos
         videos.append(video)
 
-        with open(cache, "w", encoding="utf-8") as f:
-            f.write(json.dumps(previous_json, ensure_ascii=False))
+        _write_json_atomic(cache, previous_json)
 
     def _split_script_for_subtitles(self, text: str, max_chars: int = 34) -> List[str]:
         """Split a Korean narration script into short subtitle chunks."""
@@ -946,15 +977,19 @@ class YouTube:
             "/mnt/c/Windows/Fonts/malgunbd.ttf",
             "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
             "/usr/share/fonts/opentype/unifont/unifont.otf",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf",
+            "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
             os.path.join(get_fonts_dir(), get_font()),
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         ]
         for candidate in candidates:
-            if os.path.exists(candidate):
+            if candidate and os.path.isfile(candidate):
                 if "malgun" not in os.path.basename(candidate).lower() and get_verbose():
                     warning("Malgun Gothic font file was not found; using the best available Korean subtitle font fallback.")
                 return candidate
-        return candidates[-1]
+        return ""
 
     def _render_subtitle_image(self, text: str, width: int = 1080, height: int = 360):
         """Render one subtitle block as a transparent RGBA image using Pillow."""
@@ -1131,14 +1166,17 @@ class YouTube:
         title = re.sub(r"\s+", " ", title).strip(" .")
         if not title:
             title = "오늘의 IT 핵심 이슈"
-        stem = title[:56].rstrip(" .") or "오늘의 IT 핵심 이슈"
+        base_stem = title[:47].rstrip(" .") or "오늘의 IT 핵심 이슈"
         reserved_names = {
             "CON", "PRN", "AUX", "NUL",
             *(f"COM{i}" for i in range(1, 10)),
             *(f"LPT{i}" for i in range(1, 10)),
         }
-        if stem.split(".", 1)[0].upper() in reserved_names:
-            stem = f"{stem}_"
+        first_part, *rest_parts = base_stem.split(".", 1)
+        if first_part.rstrip(" ").upper() in reserved_names:
+            suffix_part = f".{rest_parts[0]}" if rest_parts else ""
+            base_stem = f"{first_part.rstrip(' ')}_{suffix_part}"[:47].rstrip(" .") or "video"
+        stem = f"{base_stem}_{uuid4().hex[:8]}"
         return f"{stem}.mp4"
 
     def combine(self) -> str:
@@ -1152,33 +1190,46 @@ class YouTube:
         if not self.images:
             raise ValueError("Cannot combine video because no images were generated.")
         duration = youtube_composer.audio_duration(self.tts_path)
+        background_music_path = choose_random_song()
 
         info("[+] Combining images...")
 
         subtitles = []
+        title_overlay = None
         try:
-            subtitles_path = self.generate_safe_subtitles(self.tts_path, duration)
             try:
-                equalize_subtitles(subtitles_path, get_subtitle_max_chars())
+                subtitles_path = self.generate_safe_subtitles(self.tts_path, duration)
+                try:
+                    equalize_subtitles(subtitles_path, get_subtitle_max_chars())
+                except Exception as e:
+                    warning(f"Failed to equalize subtitles, using raw subtitles: {e}")
+                subtitles = self._create_subtitle_clips(subtitles_path)
+                self.subtitles_path = subtitles_path
             except Exception as e:
-                warning(f"Failed to equalize subtitles, using raw subtitles: {e}")
-            subtitles = self._create_subtitle_clips(subtitles_path)
-            self.subtitles_path = subtitles_path
-        except Exception as e:
-            warning(f"Failed to create subtitles, continuing without subtitles: {e}")
+                warning(f"Failed to create subtitles, continuing without subtitles: {e}")
 
-        title_overlay = self._create_title_overlay_clip(duration)
+            title_overlay = self._create_title_overlay_clip(duration)
+            threads = get_threads()
+            music_volume = get_background_music_volume()
+            music_fade_seconds = get_background_music_fade_seconds()
+            verbose = get_verbose()
+        except Exception:
+            youtube_composer._close_clip(title_overlay)
+            for clip in subtitles:
+                youtube_composer._close_clip(clip)
+            raise
+
         youtube_composer.compose_short_video(
             image_paths=self.images,
             tts_path=self.tts_path,
-            background_music_path=choose_random_song(),
+            background_music_path=background_music_path,
             output_path=combined_image_path,
             subtitle_clips=subtitles,
             title_overlay_clip=title_overlay,
-            threads=get_threads(),
-            music_volume=get_background_music_volume(),
-            music_fade_seconds=get_background_music_fade_seconds(),
-            verbose=get_verbose(),
+            threads=threads,
+            music_volume=music_volume,
+            music_fade_seconds=music_fade_seconds,
+            verbose=verbose,
             info_callback=info,
         )
 
@@ -1266,16 +1317,23 @@ class YouTube:
             channel_id (str): The Channel ID.
         """
         driver = self.browser
+        if driver is None:
+            raise RuntimeError("YouTube browser is not initialized for get_channel_id().")
         driver.get("https://studio.youtube.com")
         time.sleep(2)
-        channel_id = driver.current_url.split("/")[-1]
+        current_url = str(getattr(driver, "current_url", "") or "")
+        match = re.search(r"/channel/([^/?#]+)", current_url)
+        channel_id = match.group(1) if match else current_url.rstrip("/").split("?")[0].split("/")[-1]
         self.channel_id = channel_id
 
         return channel_id
 
-    def upload_video(self) -> bool:
+    def upload_video(self, skip_quality_gate: bool = False) -> bool:
         """
         Uploads the video to YouTube through the official YouTube Data API.
+
+        Args:
+            skip_quality_gate (bool): Bypass pre-upload subtitle/video/structure QC gate when True.
 
         Returns:
             success (bool): Whether the upload was successful or not.
@@ -1293,6 +1351,45 @@ class YouTube:
                     f"Resolve the image generation fallback and regenerate before uploading. Reasons: {reason_text}"
                 )
             metadata = getattr(self, "metadata", {}) or {}
+            if not skip_quality_gate:
+                subtitles_path = getattr(self, "subtitles_path", "")
+                if not subtitles_path or not os.path.isfile(subtitles_path):
+                    raise ValueError(
+                        "Upload blocked because required subtitles file is missing."
+                    )
+                import tempfile
+                from . import youtube_review
+
+                with tempfile.TemporaryDirectory(prefix="yt-upload-qc-") as qc_dir:
+                    frame_path = os.path.join(qc_dir, "review-frame.png")
+                    review = youtube_review.extract_video_review_frame(
+                        self.video_path,
+                        frame_path,
+                        subtitle_path=subtitles_path,
+                        title_overlay_expected=True,
+                        temp_dir=qc_dir,
+                    )
+                structure = youtube_review.build_structure_quality_fields(
+                    script=getattr(self, "script", ""),
+                    images=list(getattr(self, "images", None) or []),
+                    image_prompts=list(getattr(self, "image_prompts", None) or []),
+                    duration=review.get("duration"),
+                    metadata=metadata,
+                    subtitle_path=subtitles_path,
+                    validate_image_files=True,
+                    subtitle_max_chars=get_subtitle_max_chars(),
+                    placeholder_visuals_used=bool(getattr(self, "has_placeholder_visuals", False)),
+                    placeholder_visual_reasons=list(getattr(self, "placeholder_visual_reasons", None) or []),
+                )
+                if youtube_review.review_archive_status(review, structure) != "generated":
+                    warnings_summary = [
+                        *(review.get("review_warnings") or []),
+                        *(structure.get("structure_warnings") or []),
+                    ]
+                    raise ValueError(
+                        "Upload blocked by quality gate "
+                        f"(warnings: {', '.join(warnings_summary) or 'needs_review'})."
+                    )
             title = metadata.get("title") or getattr(self, "subject", "")
             description = metadata.get("description", "")
             uploaded = upload_video(
@@ -1310,22 +1407,27 @@ class YouTube:
             if get_verbose():
                 success(f" => Uploaded Video: {url}")
 
-            # Add video to cache
-            self.add_video(
-                {
-                    "title": uploaded["title"],
-                    "description": uploaded["description"],
-                    "url": url,
-                    "date": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                }
-            )
+            # Add video to cache (do not report live upload as failed if cache write fails)
+            try:
+                self.add_video(
+                    {
+                        "title": uploaded["title"],
+                        "description": uploaded["description"],
+                        "url": url,
+                        "date": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    }
+                )
+            except Exception as cache_exc:
+                warning(f"Video uploaded ({url}) but failed to update local cache: {cache_exc}")
 
             return True
         except Exception as exc:
             warning(f"YouTube upload failed: {exc}")
             if self.browser is not None:
+                browser = self.browser
+                self.browser = None
                 try:
-                    self.browser.quit()
+                    browser.quit()
                 except Exception:
                     pass
             return False
@@ -1341,20 +1443,12 @@ class YouTube:
         os.makedirs(os.path.dirname(cache), exist_ok=True)
         if not os.path.exists(cache):
             # Create the cache file
-            with open(cache, "w", encoding="utf-8") as file:
-                json.dump({"accounts": []}, file, indent=4, ensure_ascii=False)
+            _write_json_atomic(cache, {"accounts": []})
             return []
 
         videos = []
         # Read the cache file
-        try:
-            with open(cache, "r", encoding="utf-8") as file:
-                previous_json = json.loads(file.read() or "{}")
-        except json.JSONDecodeError:
-            previous_json = {}
-
-        if not isinstance(previous_json, dict):
-            previous_json = {}
+        previous_json = _read_json_dict(cache)
         accounts = previous_json.get("accounts", [])
         if not isinstance(accounts, list):
             accounts = []

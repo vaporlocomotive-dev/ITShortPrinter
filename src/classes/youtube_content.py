@@ -1,4 +1,5 @@
 import re
+import unicodedata
 from dataclasses import asdict, is_dataclass
 
 SCRIPT_MIN_CHARS = 120
@@ -40,7 +41,7 @@ def script_quality_warnings(script: str) -> list[str]:
 
 def clean_generated_korean_text(text: str) -> str:
     """Clean common LLM artifacts before TTS/subtitles/metadata are rendered."""
-    text = str(text or "")
+    text = unicodedata.normalize("NFC", str(text or ""))
     replacements = {
         "Agentic AIagentic": "에이전틱 AI",
         "agentic AIagentic": "에이전틱 AI",
@@ -62,17 +63,55 @@ def clean_generated_korean_text(text: str) -> str:
         text = text.replace(old, new)
     text = re.sub(r"```(?:json)?|```", "", text, flags=re.IGNORECASE)
     text = re.sub(r"(?m)^\s*(?:NARRATOR|VOICEOVER|대본|내레이션)\s*[:：-]\s*", "", text, flags=re.IGNORECASE)
-    text = re.sub(r"(?m)^\s*(?:[-*•]+|\d+[.)])\s+", "", text)
+    text = re.sub(r"(?m)^\s*(?:[-*•]+|\d{1,2}(?!\d)[.)])\s+", "", text)
     text = re.sub(r"[\u1100-\u11ff]+", "", text)
     text = re.sub(r"\s+", " ", text).strip()
     return text
+
+
+def _strip_outer_delimiters(title: str) -> str:
+    """Strip wrapping quotes or balanced outer bracket pairs without mangling prefixes/suffixes."""
+    quote_chars = "\"'“”‘’"
+    bracket_pairs = {"[": "]", "(": ")", "{": "}", "<": ">"}
+    changed = True
+    while changed and title:
+        changed = False
+        stripped = title.strip()
+        if stripped != title:
+            title = stripped
+            changed = True
+        if not title:
+            break
+        if title[0] in quote_chars or title[-1] in quote_chars:
+            trimmed = title.strip(quote_chars).strip()
+            if trimmed != title:
+                title = trimmed
+                changed = True
+                continue
+        open_ch = title[0]
+        close_ch = bracket_pairs.get(open_ch)
+        if close_ch and len(title) >= 2 and title[-1] == close_ch:
+            depth = 0
+            wraps_entire_string = True
+            for idx, ch in enumerate(title):
+                if ch == open_ch:
+                    depth += 1
+                elif ch == close_ch:
+                    depth -= 1
+                    if depth == 0 and idx < len(title) - 1:
+                        wraps_entire_string = False
+                        break
+            if wraps_entire_string and depth == 0:
+                title = title[1:-1].strip()
+                changed = True
+    return title
 
 
 def clean_metadata_title(title: str, source_text: str | list | tuple = "") -> str:
     """Normalize title text used for upload metadata and persistent overlays."""
     title = clean_generated_korean_text(title)
     title = re.sub(r"^\s*(?:제목|Title)\s*[:：-]\s*", "", title, flags=re.IGNORECASE)
-    title = re.sub(r"^[\"'“”‘’\[\]{}()<>]+|[\"'“”‘’\[\]{}()<>]+$", "", title).strip()
+    title = _strip_outer_delimiters(title)
 
     hype_replacements = {
         "국내 최초!": "",
@@ -88,9 +127,9 @@ def clean_metadata_title(title: str, source_text: str | list | tuple = "") -> st
     for old, new in hype_replacements.items():
         title = title.replace(old, new)
     if isinstance(source_text, (list, tuple)):
-        sources = [str(value or "").casefold() for value in source_text]
+        sources = [unicodedata.normalize("NFC", str(value or "")).casefold() for value in source_text]
     else:
-        sources = [str(source_text or "").casefold()]
+        sources = [unicodedata.normalize("NFC", str(source_text or "")).casefold()]
 
     def remove_unsupported_digit_hashtag(match: re.Match) -> str:
         candidate = match.group(1)
@@ -106,9 +145,13 @@ def clean_metadata_title(title: str, source_text: str | list | tuple = "") -> st
         tag = re.sub(r"[^0-9a-z가-힣]", "", candidate.casefold())
         separator = r"[^0-9a-z가-힣]*"
         source_pattern = separator.join(re.escape(char) for char in tag)
+        ends_with_ascii_alnum = bool(tag) and (
+            ("0" <= tag[-1] <= "9") or ("a" <= tag[-1] <= "z")
+        )
+        trailing_boundary = r"(?![0-9a-z])" if ends_with_ascii_alnum else r"(?![0-9a-z가-힣])"
         grounded = any(
             re.search(
-                rf"(?<![0-9a-z가-힣]){source_pattern}(?![0-9a-z가-힣])",
+                rf"(?<![0-9a-z가-힣]){source_pattern}{trailing_boundary}",
                 source,
                 flags=re.IGNORECASE,
             )
@@ -127,7 +170,7 @@ def clean_metadata_title(title: str, source_text: str | list | tuple = "") -> st
 
 def normalize_news_article(article) -> dict:
     """Normalize supported news article shapes into the shorts prompt contract."""
-    if is_dataclass(article):
+    if is_dataclass(article) and not isinstance(article, type):
         raw_article = asdict(article)
     elif isinstance(article, dict):
         raw_article = dict(article)
@@ -143,16 +186,37 @@ def normalize_news_article(article) -> dict:
     if len(str(excerpt)) > 500:
         excerpt = str(excerpt)[:500].rstrip() + "..."
 
+    def _coerce_list(value) -> list:
+        if value is None:
+            return []
+        if isinstance(value, list):
+            return value
+        if isinstance(value, (tuple, set)):
+            return list(value)
+        if isinstance(value, str):
+            stripped = value.strip()
+            return [stripped] if stripped else []
+        return []
+
+    raw_title = raw_article.get("title")
+    title = "" if raw_title is None else str(raw_title)
+    url = raw_article.get("url") or raw_article.get("canonical_url") or ""
+    canonical_url = raw_article.get("canonical_url") or raw_article.get("url") or ""
+    raw_event_type = raw_article.get("event_type")
+    raw_confidence = raw_article.get("confidence")
+    raw_shorts_score = raw_article.get("shorts_score")
+    if raw_shorts_score is None:
+        raw_shorts_score = raw_article.get("score")
+
     return {
         **raw_article,
-        "title": raw_article.get("title", ""),
+        "title": title,
         "raw_excerpt": excerpt,
-        "url": raw_article.get("url") or raw_article.get("canonical_url", ""),
-        "canonical_url": raw_article.get("canonical_url")
-        or raw_article.get("url", ""),
-        "brands": raw_article.get("brands", []),
-        "technologies": raw_article.get("technologies", []),
-        "event_type": raw_article.get("event_type", ""),
-        "confidence": raw_article.get("confidence", ""),
-        "shorts_score": raw_article.get("shorts_score", raw_article.get("score", "")),
+        "url": url,
+        "canonical_url": canonical_url,
+        "brands": _coerce_list(raw_article.get("brands")),
+        "technologies": _coerce_list(raw_article.get("technologies")),
+        "event_type": "" if raw_event_type is None else raw_event_type,
+        "confidence": "" if raw_confidence is None else raw_confidence,
+        "shorts_score": "" if raw_shorts_score is None else raw_shorts_score,
     }

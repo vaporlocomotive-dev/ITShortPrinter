@@ -1,8 +1,10 @@
 import os
 import sys
+import tempfile
 import unittest
 import wave
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -34,111 +36,116 @@ class YouTubeCombineSmokeTests(unittest.TestCase):
 
     def test_combine_can_write_mp4_without_subtitle_dependencies(self):
         from PIL import Image
+        import classes.YouTube as youtube_module
         from classes.YouTube import YouTube
+        import utils
 
-        media_dir = PROJECT_ROOT / ".mp"
-        songs_dir = PROJECT_ROOT / "Songs"
-        media_dir.mkdir(exist_ok=True)
-        songs_dir.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root_dir = Path(tmpdir)
+            media_dir = root_dir / ".mp"
+            songs_dir = root_dir / "Songs"
+            media_dir.mkdir(exist_ok=True)
+            songs_dir.mkdir(exist_ok=True)
 
-        image_path = media_dir / "youtube-combine-smoke-image.png"
-        tts_path = media_dir / "youtube-combine-smoke-tts.wav"
-        song_path = songs_dir / "youtube-combine-smoke-song.wav"
+            image_path = media_dir / "youtube-combine-smoke-image.png"
+            tts_path = media_dir / "youtube-combine-smoke-tts.wav"
+            song_path = songs_dir / "youtube-combine-smoke-song.wav"
 
-        Image.new("RGB", (1080, 1920), color=(15, 22, 36)).save(image_path)
-        for wav_path in [tts_path, song_path]:
-            self._write_silent_wav(wav_path)
+            Image.new("RGB", (1080, 1920), color=(15, 22, 36)).save(image_path)
+            for wav_path in [tts_path, song_path]:
+                self._write_silent_wav(wav_path)
 
-        youtube = object.__new__(YouTube)
-        youtube.images = [str(image_path)]
-        youtube.tts_path = str(tts_path)
+            youtube = object.__new__(YouTube)
+            youtube.images = [str(image_path)]
+            youtube.tts_path = str(tts_path)
 
-        output_path = youtube.combine()
+            with patch.object(youtube_module, "ROOT_DIR", str(root_dir)), patch.object(
+                utils, "ROOT_DIR", str(root_dir)
+            ):
+                output_path = youtube.combine()
 
-        self.assertTrue(Path(output_path).exists())
-        self.assertGreater(os.path.getsize(output_path), 1000)
+            self.assertTrue(Path(output_path).exists())
+            self.assertTrue(Path(output_path).is_relative_to(root_dir))
+            self.assertGreater(os.path.getsize(output_path), 1000)
 
     def test_background_music_is_looped_to_match_narration_duration(self):
         from moviepy.editor import AudioFileClip
         from classes.youtube_composer import prepare_background_music
 
-        media_dir = PROJECT_ROOT / ".mp"
-        media_dir.mkdir(exist_ok=True)
-        song_path = media_dir / "youtube-combine-short-song.wav"
-        self._write_silent_wav(song_path, seconds=0.5)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            song_path = Path(tmpdir) / "youtube-combine-short-song.wav"
+            self._write_silent_wav(song_path, seconds=0.5)
 
-        source = AudioFileClip(str(song_path))
-        prepared = None
-        try:
-            prepared = prepare_background_music(source, duration=2.0, audio_fps=24000)
-            self.assertAlmostEqual(prepared.duration, 2.0, places=2)
-        finally:
-            if prepared is not None:
-                prepared.close()
-            source.close()
+            source = AudioFileClip(str(song_path))
+            prepared = None
+            try:
+                prepared = prepare_background_music(source, duration=2.0, audio_fps=24000)
+                self.assertAlmostEqual(prepared.duration, 2.0, places=2)
+            finally:
+                if prepared is not None:
+                    prepared.close()
+                source.close()
 
     def test_background_music_fades_in_and_out_under_narration(self):
         from moviepy.editor import AudioFileClip
         from classes.youtube_composer import prepare_background_music
 
-        media_dir = PROJECT_ROOT / ".mp"
-        media_dir.mkdir(exist_ok=True)
-        song_path = media_dir / "youtube-combine-tone-song.wav"
-        self._write_tone_wav(song_path, seconds=2.0)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            song_path = Path(tmpdir) / "youtube-combine-tone-song.wav"
+            self._write_tone_wav(song_path, seconds=2.0)
 
-        source = AudioFileClip(str(song_path))
-        prepared = None
-        try:
-            prepared = prepare_background_music(
-                source,
-                duration=2.0,
-                audio_fps=24000,
-                fade_seconds=0.5,
-            )
+            source = AudioFileClip(str(song_path))
+            prepared = None
+            try:
+                prepared = prepare_background_music(
+                    source,
+                    duration=2.0,
+                    audio_fps=24000,
+                    fade_seconds=0.5,
+                )
 
-            def peak_level(start: float, end: float) -> float:
-                times = np.linspace(start, end, 24)
-                frames = np.asarray(prepared.get_frame(times), dtype=float)
-                return float(np.max(np.abs(frames)))
+                def peak_level(start: float, end: float) -> float:
+                    times = np.linspace(start, end, 24)
+                    frames = np.asarray(prepared.get_frame(times), dtype=float)
+                    return float(np.max(np.abs(frames)))
 
-            start_level = peak_level(0.01, 0.05)
-            middle_level = peak_level(0.75, 0.95)
-            end_level = peak_level(1.95, 1.99)
-            self.assertLess(start_level, middle_level)
-            self.assertLess(end_level, middle_level)
-        finally:
-            if prepared is not None:
-                prepared.close()
-            source.close()
+                start_level = peak_level(0.01, 0.05)
+                middle_level = peak_level(0.75, 0.95)
+                end_level = peak_level(1.95, 1.99)
+                self.assertLess(start_level, middle_level)
+                self.assertLess(end_level, middle_level)
+            finally:
+                if prepared is not None:
+                    prepared.close()
+                source.close()
 
     def test_narration_audio_is_normalized_before_mixing(self):
         from moviepy.editor import AudioFileClip
         from classes.youtube_composer import prepare_narration_audio
 
-        media_dir = PROJECT_ROOT / ".mp"
-        media_dir.mkdir(exist_ok=True)
-        narration_path = media_dir / "youtube-low-narration.wav"
-        self._write_tone_wav(narration_path, seconds=1.0, amplitude=0.1)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            narration_path = Path(tmpdir) / "youtube-low-narration.wav"
+            self._write_tone_wav(narration_path, seconds=1.0, amplitude=0.1)
 
-        source = AudioFileClip(str(narration_path))
-        prepared = None
-        try:
-            prepared = prepare_narration_audio(
-                source,
-                audio_fps=24000,
-                target_peak=0.8,
-                max_gain=10.0,
-            )
-            times = np.linspace(0.01, 0.99, 120)
-            frames = np.asarray(prepared.get_frame(times), dtype=float)
-            peak = float(np.max(np.abs(frames)))
+            source = AudioFileClip(str(narration_path))
+            prepared = None
+            try:
+                prepared = prepare_narration_audio(
+                    source,
+                    audio_fps=24000,
+                    target_peak=0.8,
+                    max_gain=10.0,
+                )
+                times = np.linspace(0.01, 0.99, 120)
+                frames = np.asarray(prepared.get_frame(times), dtype=float)
+                peak = float(np.max(np.abs(frames)))
 
-            self.assertGreater(peak, 0.7)
-            self.assertLess(peak, 0.85)
-        finally:
-            if prepared is not None:
-                prepared.close()
-            source.close()
+                self.assertGreater(peak, 0.7)
+                self.assertLess(peak, 0.85)
+            finally:
+                if prepared is not None:
+                    prepared.close()
+                source.close()
 
     def test_audio_peak_level_falls_back_to_scalar_sampling(self):
         from moviepy.editor import AudioClip
@@ -232,22 +239,22 @@ class YouTubeCombineSmokeTests(unittest.TestCase):
         from classes.youtube_composer import SHORTS_FRAME_SIZE
         from classes.youtube_composer import create_image_sequence
 
-        media_dir = PROJECT_ROOT / ".mp"
-        media_dir.mkdir(exist_ok=True)
-        image_paths = []
-        for index in range(5):
-            image_path = media_dir / f"youtube-motion-source-{index}.png"
-            Image.new("RGB", (1080, 1920), color=(15 + index * 20, 22, 36)).save(image_path)
-            image_paths.append(str(image_path))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            media_dir = Path(tmpdir)
+            image_paths = []
+            for index in range(5):
+                image_path = media_dir / f"youtube-motion-source-{index}.png"
+                Image.new("RGB", (1080, 1920), color=(15 + index * 20, 22, 36)).save(image_path)
+                image_paths.append(str(image_path))
 
-        clips = create_image_sequence(image_paths, duration=2.0, fps=12)
-        try:
-            self.assertLessEqual(len(clips), 2)
-            self.assertTrue(all(tuple(clip.size) == SHORTS_FRAME_SIZE for clip in clips))
-            self.assertTrue(all(clip.duration >= 1.0 for clip in clips))
-        finally:
-            for clip in clips:
-                clip.close()
+            clips = create_image_sequence(image_paths, duration=2.0, fps=12)
+            try:
+                self.assertLessEqual(len(clips), 2)
+                self.assertTrue(all(tuple(clip.size) == SHORTS_FRAME_SIZE for clip in clips))
+                self.assertTrue(all(clip.duration >= 1.0 for clip in clips))
+            finally:
+                for clip in clips:
+                    clip.close()
 
     def test_visual_timeline_reuses_images_to_avoid_long_static_holds(self):
         from classes.youtube_composer import MAX_VISUAL_CLIP_SECONDS
@@ -293,27 +300,27 @@ class YouTubeCombineSmokeTests(unittest.TestCase):
         from classes.youtube_composer import concatenate_visual_sequence
         from classes.youtube_composer import create_image_sequence
 
-        media_dir = PROJECT_ROOT / ".mp"
-        media_dir.mkdir(exist_ok=True)
-        image_paths = []
-        for index in range(3):
-            image_path = media_dir / f"youtube-crossfade-source-{index}.png"
-            Image.new("RGB", (1080, 1920), color=(30, 40 + index * 30, 60)).save(image_path)
-            image_paths.append(str(image_path))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            media_dir = Path(tmpdir)
+            image_paths = []
+            for index in range(3):
+                image_path = media_dir / f"youtube-crossfade-source-{index}.png"
+                Image.new("RGB", (1080, 1920), color=(30, 40 + index * 30, 60)).save(image_path)
+                image_paths.append(str(image_path))
 
-        clips = create_image_sequence(image_paths, duration=3.0, fps=12)
-        base_clip = None
-        try:
-            base_clip = concatenate_visual_sequence(clips, duration=3.0, fps=12)
-            self.assertAlmostEqual(base_clip.duration, 3.0, places=2)
-            frame = base_clip.get_frame(1.5)
-            self.assertEqual(frame.shape[0], 1920)
-            self.assertEqual(frame.shape[1], 1080)
-        finally:
-            if base_clip is not None:
-                base_clip.close()
-            for clip in clips:
-                clip.close()
+            clips = create_image_sequence(image_paths, duration=3.0, fps=12)
+            base_clip = None
+            try:
+                base_clip = concatenate_visual_sequence(clips, duration=3.0, fps=12)
+                self.assertAlmostEqual(base_clip.duration, 3.0, places=2)
+                frame = base_clip.get_frame(1.5)
+                self.assertEqual(frame.shape[0], 1920)
+                self.assertEqual(frame.shape[1], 1080)
+            finally:
+                if base_clip is not None:
+                    base_clip.close()
+                for clip in clips:
+                    clip.close()
 
 
 if __name__ == "__main__":

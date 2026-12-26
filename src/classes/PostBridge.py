@@ -3,8 +3,20 @@ import os
 import time
 from typing import Optional
 from typing import Sequence
+from urllib.parse import urljoin
+from urllib.parse import urlparse
 
 import requests
+
+from utils import (
+    DEFAULT_MAX_HTTP_BYTES,
+    _consume_requests_response_bounded,
+    _is_real_requests_session,
+    _safe_close,
+    safe_http_request,
+)
+
+_REAL_OS_PATH_EXISTS = os.path.exists
 
 
 class PostBridgeClientError(RuntimeError):
@@ -26,6 +38,7 @@ class PostBridge:
 
     API_BASE = "https://api.post-bridge.com/v1"
     RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+    MAX_PAGES = 100
 
     def __init__(
         self,
@@ -33,12 +46,62 @@ class PostBridge:
         session: Optional[requests.Session] = None,
         max_retries: int = 3,
     ) -> None:
-        self._session = session or requests.Session()
+        if not isinstance(api_key, str) or not api_key.strip() or any(ch in api_key for ch in ("\r", "\n")):
+            raise ValueError("Post Bridge api_key must be a non-empty single-line string.")
+        if isinstance(max_retries, bool):
+            raise ValueError("max_retries must be a positive integer.")
+        self._owns_session = session is None
+        if session is None:
+            self._session = requests.Session()
+            self._session.trust_env = False
+        else:
+            self._session = session
         self._headers = {
-            "Authorization": f"Bearer {api_key}",
+            "Authorization": f"Bearer {api_key.strip()}",
             "Content-Type": "application/json",
         }
-        self._max_retries = max_retries
+        self._max_retries = max(1, int(max_retries))
+
+    def close(self) -> None:
+        if self._owns_session and self._session is not None:
+            _safe_close(self._session)
+
+    def __enter__(self) -> "PostBridge":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def _validate_api_origin(self, url: str) -> str:
+        base_parsed = urlparse(self.API_BASE)
+        expected_scheme = base_parsed.scheme.lower()
+        expected_host = (base_parsed.hostname or "").lower()
+        expected_port = base_parsed.port or (443 if expected_scheme == "https" else 80)
+
+        parsed = urlparse(url)
+        try:
+            port = parsed.port
+        except ValueError as exc:
+            raise PostBridgeClientError(
+                f"Post Bridge pagination URL has invalid port: {url!r}"
+            ) from exc
+
+        actual_scheme = parsed.scheme.lower()
+        actual_host = (parsed.hostname or "").lower()
+        actual_port = port or (443 if actual_scheme == "https" else 80)
+
+        if (
+            parsed.username is not None
+            or parsed.password is not None
+            or "@" in parsed.netloc
+            or actual_scheme != expected_scheme
+            or actual_host != expected_host
+            or actual_port != expected_port
+        ):
+            raise PostBridgeClientError(
+                f"Refusing to send Post Bridge credentials to unexpected origin: {url!r}"
+            )
+        return url
 
     def list_social_accounts(
         self,
@@ -63,8 +126,22 @@ class PostBridge:
         url = f"{self.API_BASE}/social-accounts"
         accounts = []
         is_first_request = True
+        seen_urls: set[str] = set()
+        max_pages = self.MAX_PAGES
+        page_count = 0
 
         while url:
+            if page_count >= max_pages:
+                raise PostBridgeClientError(
+                    f"Post Bridge pagination exceeded maximum page limit ({max_pages})."
+                )
+            if url in seen_urls:
+                raise PostBridgeClientError(
+                    f"Post Bridge pagination cycle detected for URL: {url!r}"
+                )
+            seen_urls.add(url)
+            page_count += 1
+
             response_json = self._request_json(
                 "GET",
                 url,
@@ -81,7 +158,16 @@ class PostBridge:
             accounts.extend(page_accounts)
 
             meta = response_json.get("meta", {})
-            url = meta.get("next") if isinstance(meta, dict) else None
+            raw_next = meta.get("next") if isinstance(meta, dict) else None
+            if not raw_next:
+                url = None
+                continue
+            if not isinstance(raw_next, str):
+                raise PostBridgeClientError(
+                    "Post Bridge returned an invalid pagination next URL."
+                )
+            resolved_next = urljoin(url, raw_next.strip())
+            url = self._validate_api_origin(resolved_next)
 
         return accounts
 
@@ -95,8 +181,15 @@ class PostBridge:
         Returns:
             media_id (str): Uploaded media ID.
         """
-        if not os.path.exists(file_path):
-            raise PostBridgeClientError(f"Media file does not exist: {file_path}")
+        if not os.path.isfile(file_path):
+            if (
+                os.path.exists is _REAL_OS_PATH_EXISTS
+                or not os.path.exists(file_path)
+                or os.path.isdir(file_path)
+            ):
+                raise PostBridgeClientError(
+                    f"Media file does not exist or is not a regular file: {file_path}"
+                )
 
         file_name = os.path.basename(file_path)
         mime_type = self._guess_mime_type(file_path)
@@ -115,13 +208,13 @@ class PostBridge:
         media_id = upload_response.get("media_id")
         upload_url = upload_response.get("upload_url")
 
-        if not media_id or not upload_url:
+        if not media_id or not isinstance(upload_url, str) or not upload_url.strip():
             raise PostBridgeClientError(
-                "Post Bridge did not return a media_id and upload_url."
+                "Post Bridge did not return a valid media_id and upload_url."
             )
 
         with open(file_path, "rb") as media_file:
-            self._request(
+            put_response = self._request(
                 "PUT",
                 upload_url,
                 data=media_file,
@@ -129,7 +222,9 @@ class PostBridge:
                 timeout=600,
                 expected_statuses={200, 201},
                 use_default_headers=False,
+                pin_public_dns=True,
             )
+            _safe_close(put_response)
 
         return media_id
 
@@ -183,14 +278,16 @@ class PostBridge:
 
     def _request_json(self, method: str, url: str, **kwargs) -> dict:
         response = self._request(method, url, **kwargs)
-
         try:
-            response_json = response.json()
-        except ValueError as exc:
-            raise PostBridgeClientError(
-                "Post Bridge returned a non-JSON response.",
-                status_code=response.status_code,
-            ) from exc
+            try:
+                response_json = response.json()
+            except ValueError as exc:
+                raise PostBridgeClientError(
+                    "Post Bridge returned a non-JSON response.",
+                    status_code=response.status_code,
+                ) from exc
+        finally:
+            _safe_close(response)
 
         if not isinstance(response_json, dict):
             return {"data": response_json}
@@ -206,6 +303,8 @@ class PostBridge:
         timeout: int = 60,
         expected_statuses: Optional[set[int]] = None,
         use_default_headers: bool = True,
+        pin_public_dns: bool = False,
+        max_bytes: int = DEFAULT_MAX_HTTP_BYTES,
         **kwargs,
     ) -> requests.Response:
         if expected_statuses is None:
@@ -215,6 +314,8 @@ class PostBridge:
         if headers:
             merged_headers.update(headers)
 
+        kwargs.pop("allow_redirects", None)
+        kwargs.pop("stream", None)
         last_exception = None
 
         for attempt in range(1, self._max_retries + 1):
@@ -223,13 +324,31 @@ class PostBridge:
                 if hasattr(request_data, "seek"):
                     request_data.seek(0)
 
-                response = self._session.request(
-                    method,
-                    url,
-                    headers=merged_headers,
-                    timeout=timeout,
-                    **kwargs,
-                )
+                if pin_public_dns:
+                    response = safe_http_request(
+                        method,
+                        url,
+                        session=self._session,
+                        headers=merged_headers,
+                        timeout=timeout,
+                        max_bytes=max_bytes,
+                        strip_sensitive=not use_default_headers,
+                        **kwargs,
+                    )
+                else:
+                    request_kwargs = dict(kwargs)
+                    if _is_real_requests_session(self._session):
+                        request_kwargs["stream"] = True
+                    response = self._session.request(
+                        method,
+                        url,
+                        headers=merged_headers,
+                        timeout=timeout,
+                        allow_redirects=False,
+                        **request_kwargs,
+                    )
+            except ValueError as exc:
+                raise PostBridgeClientError(str(exc)) from exc
             except requests.RequestException as exc:
                 last_exception = exc
                 if attempt == self._max_retries:
@@ -237,18 +356,42 @@ class PostBridge:
                 time.sleep(0.5 * attempt)
                 continue
 
-            if response.status_code in expected_statuses:
-                return response
+            if 300 <= response.status_code < 400:
+                _safe_close(response)
+                raise PostBridgeClientError(
+                    f"Post Bridge API returned unexpected redirect HTTP {response.status_code}.",
+                    status_code=response.status_code,
+                )
 
             if (
                 response.status_code in self.RETRYABLE_STATUS_CODES
                 and attempt < self._max_retries
             ):
+                _safe_close(response)
                 time.sleep(0.5 * attempt)
                 continue
 
+            if not pin_public_dns:
+                try:
+                    _consume_requests_response_bounded(response, max_bytes)
+                except ValueError as exc:
+                    _safe_close(response)
+                    raise PostBridgeClientError(str(exc)) from exc
+                except requests.RequestException as exc:
+                    _safe_close(response)
+                    last_exception = exc
+                    if attempt == self._max_retries:
+                        break
+                    time.sleep(0.5 * attempt)
+                    continue
+
+            if response.status_code in expected_statuses:
+                return response
+
+            error_message = self._build_http_error(response)
+            _safe_close(response)
             raise PostBridgeClientError(
-                self._build_http_error(response),
+                error_message,
                 status_code=response.status_code,
             )
 

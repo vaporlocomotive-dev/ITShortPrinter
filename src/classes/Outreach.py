@@ -5,6 +5,7 @@ import csv
 import time
 import glob
 import shlex
+import tempfile
 import zipfile
 import yagmail
 import requests
@@ -26,6 +27,8 @@ from utils import (
 # Default timeout (seconds) for outbound HTTP calls so a slow or unresponsive
 # host cannot hang the outreach run indefinitely.
 HTTP_TIMEOUT = 30
+EMAIL_PATTERN = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,7}\b")
+EMAIL_FULLMATCH_PATTERN = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,7}$")
 
 
 class Outreach:
@@ -41,7 +44,7 @@ class Outreach:
             None
         """
         # Check if go is installed
-        self.go_installed = os.system("go version") == 0
+        self.go_installed = self.is_go_installed()
 
         # Set niche
         self.niche = get_google_maps_scraper_niche()
@@ -67,9 +70,14 @@ class Outreach:
         """
         # Check if go is installed
         try:
-            subprocess.call(["go", "version"])
-            return True
-        except Exception as e:
+            completed = subprocess.run(
+                ["go", "version"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            return completed.returncode == 0
+        except Exception:
             return False
 
     def unzip_file(self, zip_link: str) -> None:
@@ -92,9 +100,17 @@ class Outreach:
             max_bytes=DEFAULT_MAX_ARCHIVE_BYTES,
             requester=requests.get,
         )
-        r.raise_for_status()
-        with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
-            safe_extract_zip(zf, Path.cwd())
+        try:
+            r.raise_for_status()
+            with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
+                safe_extract_zip(zf, Path.cwd())
+        finally:
+            close_fn = getattr(r, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
     def build_scraper(self) -> None:
         """
@@ -147,14 +163,27 @@ class Outreach:
             else "google-maps-scraper"
         )
         if isinstance(args, str):
-            arg_list = shlex.split(args)
+            if os.name == "nt":
+                raw_tokens = shlex.split(args, posix=False)
+                arg_list = [
+                    token[1:-1]
+                    if len(token) >= 2 and token[0] == token[-1] and token[0] in ('"', "'")
+                    else token
+                    for token in raw_tokens
+                ]
+            else:
+                arg_list = shlex.split(args)
         elif isinstance(args, (list, tuple)):
             arg_list = [str(arg) for arg in args]
         else:
             raise TypeError(f"Expected args to be str, list, or tuple, got {type(args).__name__}")
         command = [os.path.join(os.getcwd(), binary_name)] + arg_list
         try:
-            scraper_process = subprocess.run(command, timeout=float(timeout))
+            scraper_process = subprocess.run(
+                command,
+                stdin=subprocess.DEVNULL,
+                timeout=float(timeout),
+            )
 
             if scraper_process.returncode == 0:
                 print(colored("=> Scraper finished successfully.", "green"))
@@ -166,50 +195,51 @@ class Outreach:
             print(colored("An error occurred while running the scraper:", "red"))
             print(str(e))
 
-    def get_items_from_file(self, file_name: str) -> list:
+    def get_items_from_file(self, file_name: str) -> list[list[str]]:
         """
-        Read and return items from a file.
+        Read and return CSV rows (excluding header) from a scraper output file.
 
         Args:
             file_name (str): The name of the file to read from.
 
         Returns:
-            list: The items from the file.
+            list[list[str]]: Parsed CSV rows from the file.
         """
-        # Read and return items from a file
-        with open(file_name, "r", errors="ignore") as f:
-            items = f.readlines()
-            items = [item.strip() for item in items[1:]]
-            return items
+        with open(file_name, "r", encoding="utf-8", newline="", errors="ignore") as f:
+            rows = list(csv.reader(f))
+            return rows[1:] if len(rows) > 1 else []
 
-    def set_email_for_website(self, index: int, website: str, output_file: str):
+    def set_email_for_website(
+        self, index: int, website: str, output_file: str, response=None
+    ):
         """Extracts an email address from a website and updates a CSV file with it.
 
-        This method sends a GET request to the specified website, searches for the
-        first email address in the HTML content, and appends it to the specified
-        row in a CSV file. If no email address is found, no changes are made to
-        the CSV file.
+        This method sends a GET request to the specified website (unless an already
+        fetched response is provided), searches for the first email address in the
+        HTML content, and appends it to the specified row in a CSV file atomically.
+        If no email address is found, no changes are made to the CSV file.
 
         Args:
             index (int): The row index in the CSV file where the email should be appended.
             website (str): The URL of the website to extract the email address from.
-            output_file (str): The path to the CSV file to update with the extracted email."""
+            output_file (str): The path to the CSV file to update with the extracted email.
+            response: Optional pre-fetched HTTP response to reuse instead of re-fetching."""
         # Extract and set an email for a website
         email = ""
 
-        r = safe_http_get(
-            website,
-            timeout=HTTP_TIMEOUT,
-            max_bytes=DEFAULT_MAX_HTTP_BYTES,
-            requester=requests.get,
+        r = (
+            response
+            if response is not None
+            else safe_http_get(
+                website,
+                timeout=HTTP_TIMEOUT,
+                max_bytes=DEFAULT_MAX_HTTP_BYTES,
+                requester=requests.get,
+            )
         )
         if r.status_code == 200:
-            # Define a regular expression pattern to match email addresses
-            email_pattern = r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,7}\b"
-
             # Find all email addresses in the HTML string
-            email_addresses = re.findall(email_pattern, r.text)
-
+            email_addresses = EMAIL_PATTERN.findall(r.text)
             email = email_addresses[0] if len(email_addresses) > 0 else ""
 
         if email:
@@ -217,11 +247,43 @@ class Outreach:
             with open(output_file, "r", encoding="utf-8", newline="", errors="ignore") as csvfile:
                 csvreader = csv.reader(csvfile)
                 items = list(csvreader)
-                items[index].append(email)
+                if 0 <= index < len(items):
+                    items[index].append(email)
 
-            with open(output_file, "w", encoding="utf-8", newline="", errors="ignore") as csvfile:
-                csvwriter = csv.writer(csvfile)
-                csvwriter.writerows(items)
+            target_dir = os.path.dirname(os.path.abspath(output_file)) or "."
+            os.makedirs(target_dir, exist_ok=True)
+            tmp_path: str | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    newline="",
+                    errors="ignore",
+                    dir=target_dir,
+                    prefix=f".{os.path.basename(output_file)}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as tmp_file:
+                    tmp_path = tmp_file.name
+                    csvwriter = csv.writer(tmp_file)
+                    csvwriter.writerows(items)
+                    tmp_file.flush()
+                    os.fsync(tmp_file.fileno())
+                for attempt in range(5):
+                    try:
+                        os.replace(tmp_path, output_file)
+                        tmp_path = None
+                        break
+                    except PermissionError:
+                        if attempt == 4:
+                            raise
+                        time.sleep(0.05 * (attempt + 1))
+            finally:
+                if tmp_path is not None:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
 
         return email
 
@@ -243,96 +305,125 @@ class Outreach:
         # Build the scraper
         self.build_scraper()
 
-        # Write the niche to a file
-        with open("niche.txt", "w") as f:
-            f.write(self.niche)
-
         output_path = get_results_cache_path()
         message_subject = get_outreach_message_subject()
-        message_body = get_outreach_message_body_file()
+        message_body_path = get_outreach_message_body_file()
+        yag = None
 
-        # Run
-        self.run_scraper_with_args_for_30_seconds(
-            ["-input", "niche.txt", "-results", str(output_path)],
-            timeout=get_scraper_timeout(),
-        )
+        try:
+            # Write the niche to a file
+            with open("niche.txt", "w", encoding="utf-8") as f:
+                f.write(self.niche)
 
-        if not os.path.exists(output_path):
-            error(
-                f" => Scraper output not found at {output_path}. Check scraper logs and configuration."
+            # Run
+            self.run_scraper_with_args_for_30_seconds(
+                ["-input", "niche.txt", "-results", str(output_path)],
+                timeout=get_scraper_timeout(),
             )
-            os.remove("niche.txt")
-            return
 
-        # Get the items from the file
-        items = self.get_items_from_file(output_path)
-        success(f" => Scraped {len(items)} items.")
+            if not os.path.exists(output_path):
+                error(
+                    f" => Scraper output not found at {output_path}. Check scraper logs and configuration."
+                )
+                return
 
-        # Remove the niche file
-        os.remove("niche.txt")
+            # Get the items from the file
+            items = self.get_items_from_file(output_path)
+            success(f" => Scraped {len(items)} items.")
 
-        time.sleep(2)
+            if not items:
+                return
 
-        # Create a yagmail SMTP client outside the loop
-        yag = yagmail.SMTP(
-            user=self.email_creds["username"],
-            password=self.email_creds["password"],
-            host=self.email_creds["smtp_server"],
-            port=self.email_creds["smtp_port"],
-        )
+            message_body_template: str | None = None
+            if message_body_path and os.path.isfile(message_body_path):
+                with open(message_body_path, "r", encoding="utf-8") as f:
+                    message_body_template = f.read()
 
-        # Get the email for each business
-        for index, item in enumerate(items, start=1):
-            try:
-                # Check if the item"s website is valid
-                website = ""
-                for candidate in item.split(","):
-                    cleaned = candidate.strip()
-                    if not cleaned.startswith(("http://", "https://")):
+            time.sleep(2)
+
+            # Create a yagmail SMTP client outside the loop
+            yag = yagmail.SMTP(
+                user=self.email_creds["username"],
+                password=self.email_creds["password"],
+                host=self.email_creds["smtp_server"],
+                port=self.email_creds["smtp_port"],
+            )
+
+            # Get the email for each business
+            for index, item in enumerate(items, start=1):
+                try:
+                    fields = item if isinstance(item, list) else next(csv.reader([str(item)]))
+                    if not fields:
                         continue
-                    try:
-                        validate_http_url(cleaned)
-                        website = cleaned
-                        break
-                    except ValueError:
-                        continue
-                if website != "":
-                    test_r = safe_http_get(
-                        website,
-                        timeout=HTTP_TIMEOUT,
-                        max_bytes=DEFAULT_MAX_HTTP_BYTES,
-                        requester=requests.get,
-                    )
-                    if test_r.status_code == 200:
-                        extracted_email = self.set_email_for_website(
-                            index, website, output_path
-                        )
 
-                        # Send emails using the existing SMTP connection
-                        receiver_email = extracted_email or item.split(",")[-1]
-
-                        if "@" not in receiver_email:
-                            warning(f" => No email provided. Skipping...")
+                    # Check if the item's website is valid
+                    website = ""
+                    for candidate in fields:
+                        cleaned = candidate.strip()
+                        if not cleaned.startswith(("http://", "https://")):
                             continue
-
-                        company_name = item.split(",")[0]
-                        subject = message_subject.replace(
-                            "{{COMPANY_NAME}}", company_name
+                        try:
+                            validate_http_url(cleaned)
+                            website = cleaned
+                            break
+                        except ValueError:
+                            continue
+                    if website != "":
+                        test_r = safe_http_get(
+                            website,
+                            timeout=HTTP_TIMEOUT,
+                            max_bytes=DEFAULT_MAX_HTTP_BYTES,
+                            requester=requests.get,
                         )
-                        with open(message_body, "r") as f:
-                            body = f.read().replace("{{COMPANY_NAME}}", company_name)
+                        if test_r.status_code == 200:
+                            extracted_email = self.set_email_for_website(
+                                index, website, output_path, response=test_r
+                            )
 
-                        info(f" => Sending email to {receiver_email}...")
+                            # Send emails using the existing SMTP connection
+                            fallback_email = fields[-1].strip() if fields else ""
+                            receiver_email = extracted_email.strip() if extracted_email else ""
+                            if not receiver_email and EMAIL_FULLMATCH_PATTERN.fullmatch(fallback_email):
+                                receiver_email = fallback_email
 
-                        yag.send(
-                            to=receiver_email,
-                            subject=subject,
-                            contents=body,
-                        )
+                            if not receiver_email or not EMAIL_FULLMATCH_PATTERN.fullmatch(receiver_email):
+                                warning(" => No valid email provided. Skipping...")
+                                continue
 
-                        success(f" => Sent email to {receiver_email}")
-                    else:
-                        warning(f" => Website {website} is invalid. Skipping...")
-            except Exception as err:
-                error(f" => Error: {err}...")
-                continue
+                            if message_body_template is None:
+                                with open(message_body_path, "r", encoding="utf-8") as f:
+                                    message_body_template = f.read()
+
+                            company_name = fields[0].strip()
+                            subject = message_subject.replace(
+                                "{{COMPANY_NAME}}", company_name
+                            )
+                            body = message_body_template.replace(
+                                "{{COMPANY_NAME}}", company_name
+                            )
+
+                            info(f" => Sending email to {receiver_email}...")
+
+                            yag.send(
+                                to=receiver_email,
+                                subject=subject,
+                                contents=body,
+                            )
+
+                            success(f" => Sent email to {receiver_email}")
+                        else:
+                            warning(f" => Website {website} is invalid. Skipping...")
+                except Exception as err:
+                    error(f" => Error: {err}...")
+                    continue
+        finally:
+            if yag is not None:
+                try:
+                    yag.close()
+                except Exception:
+                    pass
+            if os.path.exists("niche.txt"):
+                try:
+                    os.remove("niche.txt")
+                except OSError:
+                    pass

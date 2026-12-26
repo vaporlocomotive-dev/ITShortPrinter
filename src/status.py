@@ -8,22 +8,28 @@ except ModuleNotFoundError:
 
 
 def _ensure_utf8_stdout() -> None:
-    """Prefer UTF-8 output when the host stream allows reconfiguration."""
-    stream = getattr(sys, "stdout", None)
-    reconfigure = getattr(stream, "reconfigure", None)
-    if reconfigure is None:
-        return
-    try:
-        reconfigure(encoding="utf-8", errors="replace")
-    except (OSError, ValueError):
-        pass
+    """Prefer UTF-8 output when host stdout/stderr streams allow reconfiguration."""
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            pass
 
 
 def _safe_print(message: str) -> None:
     try:
         print(message)
     except UnicodeEncodeError:
-        print(str(message).encode("ascii", "replace").decode("ascii"))
+        try:
+            print(str(message).encode("ascii", "replace").decode("ascii"))
+        except BrokenPipeError:
+            pass
+    except BrokenPipeError:
+        pass
 
 
 def _safe_input(prompt: str) -> str:
@@ -31,7 +37,12 @@ def _safe_input(prompt: str) -> str:
         return input(prompt)
     except UnicodeEncodeError:
         fallback = str(prompt).encode("ascii", "replace").decode("ascii")
-        return input(fallback)
+        try:
+            return input(fallback)
+        except EOFError:
+            return ""
+    except EOFError:
+        return ""
 
 
 _ensure_utf8_stdout()

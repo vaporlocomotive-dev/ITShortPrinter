@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import shutil
 import re
 import tempfile
@@ -13,7 +14,13 @@ from PIL import Image, ImageDraw, ImageFont, ImageStat, ImageOps
 
 from .youtube_content import METADATA_TITLE_MAX_CHARS
 from .youtube_content import script_char_count, script_quality_warnings, script_sentence_count
-from .youtube_subtitles import title_overlay_display_duration
+from .youtube_subtitles import (
+    SUBTITLE_FADE_SECONDS,
+    TITLE_OVERLAY_FADE_SECONDS,
+    parse_srt_entries,
+    parse_srt_timestamp,
+    title_overlay_display_duration,
+)
 
 SHORTS_TARGET_SIZE = (1080, 1920)
 SHORTS_ASPECT_RATIO = SHORTS_TARGET_SIZE[0] / SHORTS_TARGET_SIZE[1]
@@ -74,7 +81,7 @@ def _review_timestamps(duration: float, ratio: float = 0.35) -> list[float]:
             min(max(duration * 0.75, 1.0), max(duration - 0.5, 0.0)),
         ]
     else:
-        intro = min(max(duration * 0.08, 1.0), max(duration - 1.0, 0.0))
+        intro = min(max(duration * 0.08, 1.0), 4.5, max(duration - 1.0, 0.0))
         candidates = [
             intro,
             primary,
@@ -194,16 +201,40 @@ def _metadata_title_quality(metadata: dict | None) -> dict:
 
 
 def _parse_srt_timestamp_seconds(timestamp: str) -> float | None:
-    match = re.match(r"^\s*(\d+):(\d{2}):(\d{2})[,.](\d{1,3})\s*$", str(timestamp or ""))
-    if not match:
+    try:
+        seconds = parse_srt_timestamp(timestamp)
+    except (ValueError, TypeError):
         return None
-    hours, minutes, seconds, millis = match.groups()
-    return (
-        int(hours) * 3600
-        + int(minutes) * 60
-        + int(seconds)
-        + int(millis.ljust(3, "0")[:3]) / 1000.0
-    )
+    if seconds < 0:
+        return None
+    return seconds
+
+
+def _merged_interval_duration(
+    intervals: list[tuple[float, float]],
+    max_duration: float,
+) -> float:
+    if max_duration <= 0 or not intervals:
+        return 0.0
+    clamped: list[tuple[float, float]] = []
+    for start, end in intervals:
+        s = max(0.0, min(max_duration, float(start)))
+        e = max(0.0, min(max_duration, float(end)))
+        if e > s:
+            clamped.append((s, e))
+    if not clamped:
+        return 0.0
+    clamped.sort()
+    merged_start, merged_end = clamped[0]
+    total = 0.0
+    for s, e in clamped[1:]:
+        if s <= merged_end:
+            merged_end = max(merged_end, e)
+        else:
+            total += merged_end - merged_start
+            merged_start, merged_end = s, e
+    total += merged_end - merged_start
+    return total
 
 
 def _subtitle_artifact_quality(subtitle_path: str | Path | None) -> dict:
@@ -215,6 +246,7 @@ def _subtitle_artifact_quality(subtitle_path: str | Path | None) -> dict:
             "subtitle_entry_count": None,
             "subtitle_first_start_seconds": None,
             "subtitle_last_end_seconds": None,
+            "subtitle_intervals": [],
             "warnings": [],
         }
 
@@ -227,6 +259,7 @@ def _subtitle_artifact_quality(subtitle_path: str | Path | None) -> dict:
             "subtitle_entry_count": 0,
             "subtitle_first_start_seconds": None,
             "subtitle_last_end_seconds": None,
+            "subtitle_intervals": [],
             "warnings": ["structure_subtitle_file_missing"],
         }
 
@@ -239,43 +272,58 @@ def _subtitle_artifact_quality(subtitle_path: str | Path | None) -> dict:
             "subtitle_entry_count": 0,
             "subtitle_first_start_seconds": None,
             "subtitle_last_end_seconds": None,
+            "subtitle_intervals": [],
             "warnings": ["structure_subtitle_file_missing"],
         }
 
+    warnings: list[str] = []
     try:
         file_bytes = path.stat().st_size
     except OSError:
         file_bytes = None
-    warnings: list[str] = []
+        warnings.append("structure_subtitle_file_unreadable")
     if file_bytes is not None and file_bytes <= 0:
         warnings.append("structure_subtitle_file_empty")
 
     entry_count = 0
     first_start_seconds = None
     last_end_seconds = None
+    intervals: list[tuple[float, float]] = []
     if file_bytes:
         try:
-            content = path.read_text(encoding="utf-8").strip()
+            content = path.read_text(encoding="utf-8-sig").strip()
             for block in re.split(r"\n\s*\n", content):
                 lines = [line.strip() for line in block.splitlines() if line.strip()]
+                if not lines:
+                    continue
                 if len(lines) >= 3 and "-->" in lines[1]:
-                    start_raw, end_raw = [part.strip() for part in lines[1].split("-->", 1)]
-                    start_seconds = _parse_srt_timestamp_seconds(start_raw)
-                    end_seconds = _parse_srt_timestamp_seconds(end_raw)
-                    if start_seconds is None or end_seconds is None or end_seconds <= start_seconds:
-                        warnings.append("structure_subtitle_timestamp_invalid")
-                        continue
-                    entry_count += 1
-                    first_start_seconds = (
-                        start_seconds
-                        if first_start_seconds is None
-                        else min(first_start_seconds, start_seconds)
-                    )
-                    last_end_seconds = (
-                        end_seconds
-                        if last_end_seconds is None
-                        else max(last_end_seconds, end_seconds)
-                    )
+                    timing_line = lines[1]
+                    text_lines = lines[2:]
+                elif len(lines) >= 2 and "-->" in lines[0]:
+                    timing_line = lines[0]
+                    text_lines = lines[1:]
+                else:
+                    continue
+                if not "\n".join(text_lines).strip():
+                    continue
+                start_raw, end_raw = [part.strip() for part in timing_line.split("-->", 1)]
+                start_seconds = _parse_srt_timestamp_seconds(start_raw)
+                end_seconds = _parse_srt_timestamp_seconds(end_raw)
+                if start_seconds is None or end_seconds is None or end_seconds <= start_seconds:
+                    warnings.append("structure_subtitle_timestamp_invalid")
+                    continue
+                entry_count += 1
+                intervals.append((start_seconds, end_seconds))
+                first_start_seconds = (
+                    start_seconds
+                    if first_start_seconds is None
+                    else min(first_start_seconds, start_seconds)
+                )
+                last_end_seconds = (
+                    end_seconds
+                    if last_end_seconds is None
+                    else max(last_end_seconds, end_seconds)
+                )
         except Exception:
             warnings.append("structure_subtitle_file_unreadable")
 
@@ -289,6 +337,7 @@ def _subtitle_artifact_quality(subtitle_path: str | Path | None) -> dict:
         "subtitle_entry_count": entry_count,
         "subtitle_first_start_seconds": first_start_seconds,
         "subtitle_last_end_seconds": last_end_seconds,
+        "subtitle_intervals": intervals,
         "warnings": warnings,
     }
 
@@ -301,17 +350,39 @@ def _subtitle_review_entries(subtitle_path: str | Path | None) -> list[tuple[flo
     if not path.exists():
         return []
 
+    try:
+        parsed = parse_srt_entries(str(path))
+        return [
+            (start, end)
+            for start, end, text in parsed
+            if start >= 0 and end > start and str(text or "").strip()
+        ]
+    except ValueError:
+        pass
+    except Exception:
+        return []
+
     entries: list[tuple[float, float]] = []
     try:
-        content = path.read_text(encoding="utf-8").strip()
+        content = path.read_text(encoding="utf-8-sig").strip()
     except Exception:
         return []
 
     for block in re.split(r"\n\s*\n", content):
         lines = [line.strip() for line in block.splitlines() if line.strip()]
-        if len(lines) < 2 or "-->" not in lines[1]:
+        if not lines:
             continue
-        start_raw, end_raw = [part.strip() for part in lines[1].split("-->", 1)]
+        if len(lines) >= 3 and "-->" in lines[1]:
+            timing_line = lines[1]
+            text_lines = lines[2:]
+        elif len(lines) >= 2 and "-->" in lines[0]:
+            timing_line = lines[0]
+            text_lines = lines[1:]
+        else:
+            continue
+        if not "\n".join(text_lines).strip():
+            continue
+        start_raw, end_raw = [part.strip() for part in timing_line.split("-->", 1)]
         start_seconds = _parse_srt_timestamp_seconds(start_raw)
         end_seconds = _parse_srt_timestamp_seconds(end_raw)
         if start_seconds is None or end_seconds is None or end_seconds <= start_seconds:
@@ -321,14 +392,25 @@ def _subtitle_review_entries(subtitle_path: str | Path | None) -> list[tuple[flo
 
 
 def _subtitle_expected_at(timestamp: float, entries: list[tuple[float, float]]) -> bool:
-    return any(start <= timestamp <= end for start, end in entries)
+    for start, end in entries:
+        cue_duration = end - start
+        if cue_duration <= 0:
+            continue
+        if cue_duration > 2 * SUBTITLE_FADE_SECONDS:
+            if (start + SUBTITLE_FADE_SECONDS) <= timestamp <= (end - SUBTITLE_FADE_SECONDS):
+                return True
+        elif start < timestamp < end:
+            return True
+    return False
 
 
 def _title_overlay_expected_at(timestamp: float, duration: float, enabled: bool) -> bool:
     if not enabled or duration <= 0:
         return False
     display_duration = title_overlay_display_duration(duration)
-    return 0 <= timestamp <= display_duration
+    if display_duration > 2 * TITLE_OVERLAY_FADE_SECONDS:
+        return TITLE_OVERLAY_FADE_SECONDS <= timestamp <= (display_duration - TITLE_OVERLAY_FADE_SECONDS)
+    return 0.0 < timestamp < display_duration
 
 
 def _image_content_fingerprint(image: Image.Image) -> str:
@@ -478,14 +560,11 @@ def build_structure_quality_fields(
     image_quality = _image_artifact_quality(images, validate_files=validate_image_files)
     subtitle_first_start = subtitle_quality["subtitle_first_start_seconds"]
     subtitle_last_end = subtitle_quality["subtitle_last_end_seconds"]
+    subtitle_intervals = subtitle_quality.get("subtitle_intervals") or []
     subtitle_coverage_ratio = None
     if safe_duration > 0 and subtitle_first_start is not None and subtitle_last_end is not None:
-        covered_start = min(safe_duration, max(0.0, float(subtitle_first_start)))
-        covered_end = min(safe_duration, max(0.0, float(subtitle_last_end)))
-        subtitle_coverage_ratio = round(
-            max(0.0, covered_end - covered_start) / safe_duration,
-            3,
-        )
+        covered_seconds = _merged_interval_duration(subtitle_intervals, safe_duration)
+        subtitle_coverage_ratio = round(covered_seconds / safe_duration, 3)
 
     warnings.extend(script_quality_warnings(script))
     warnings.extend(title_quality["warnings"])
@@ -569,7 +648,7 @@ def build_structure_quality_fields(
             if average_subtitle_seconds is not None
             else None
         ),
-        "structure_warnings": warnings,
+        "structure_warnings": _unique_review_warnings(warnings),
         "structure_quality_pass": not warnings,
     }
 
@@ -791,7 +870,7 @@ def _video_quality_warnings(
             if width < SHORTS_TARGET_SIZE[0] or height < SHORTS_TARGET_SIZE[1]:
                 warnings.append("video_resolution_below_1080x1920")
 
-    if duration <= 0:
+    if not math.isfinite(duration) or duration <= 0:
         warnings.append("video_duration_missing")
     elif duration < MIN_REVIEW_DURATION_SECONDS:
         warnings.append("video_duration_under_5s")
@@ -800,7 +879,7 @@ def _video_quality_warnings(
     elif duration > MAX_REVIEW_DURATION_SECONDS:
         warnings.append("video_duration_over_180s")
 
-    if fps <= 0:
+    if not math.isfinite(fps) or fps <= 0:
         warnings.append("video_fps_missing")
     elif fps < MIN_REVIEW_FPS:
         warnings.append("video_fps_below_24")
@@ -809,7 +888,7 @@ def _video_quality_warnings(
 
     if file_size_bytes is None:
         warnings.append("video_file_size_missing")
-    elif duration >= MIN_REVIEW_DURATION_SECONDS:
+    elif math.isfinite(duration) and duration >= MIN_REVIEW_DURATION_SECONDS:
         bytes_per_second = file_size_bytes / max(duration, 0.1)
         if bytes_per_second < MIN_BYTES_PER_SECOND:
             warnings.append("video_file_size_low_for_duration")
@@ -826,7 +905,16 @@ def _analyze_audio_quality(clip, samples_per_second: int = 60, max_samples: int 
             "review_audio_warnings": ["audio_missing"],
         }
 
-    duration = float(getattr(clip, "duration", 0) or 0)
+    clip_duration = float(getattr(clip, "duration", 0) or 0)
+    raw_audio_duration = getattr(audio, "duration", None)
+    try:
+        audio_duration = float(raw_audio_duration) if raw_audio_duration is not None else 0.0
+    except (TypeError, ValueError):
+        audio_duration = 0.0
+    if clip_duration > 0 and audio_duration > 0:
+        duration = min(clip_duration, audio_duration)
+    else:
+        duration = clip_duration
     if duration <= 0:
         return {
             "review_audio_peak": None,
@@ -1029,6 +1117,9 @@ def extract_video_review_frame(
         }
     finally:
         if clip is not None:
-            clip.close()
+            try:
+                clip.close()
+            except Exception:
+                pass
         if temp_path is not None:
             temp_path.unlink(missing_ok=True)

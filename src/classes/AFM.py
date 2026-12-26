@@ -1,11 +1,11 @@
 import os
-from urllib.parse import urlparse
 from typing import Any
 
 from status import *
 from config import *
 from constants import *
 from llm_provider import generate_text
+from utils import validate_public_http_url
 from .Twitter import Twitter
 from selenium_firefox import *
 from selenium import webdriver
@@ -41,7 +41,17 @@ class AffiliateMarketing:
         Returns:
             None
         """
+        # Validate affiliate link before launching Firefox
+        self.affiliate_link: str = validate_public_http_url(
+            affiliate_link, resolve_dns=True
+        )
         self._fp_profile_path: str = fp_profile_path
+        self.browser: webdriver.Firefox | None = None
+
+        if not os.path.isdir(fp_profile_path):
+            raise ValueError(
+                f"Firefox profile path does not exist or is not a directory: {fp_profile_path}"
+            )
 
         # Initialize the Firefox profile
         self.options: Options = Options()
@@ -49,11 +59,6 @@ class AffiliateMarketing:
         # Set headless state of browser
         if get_headless():
             self.options.add_argument("--headless")
-
-        if not os.path.isdir(fp_profile_path):
-            raise ValueError(
-                f"Firefox profile path does not exist or is not a directory: {fp_profile_path}"
-            )
 
         # Set the profile path
         self.options.add_argument("-profile")
@@ -63,46 +68,53 @@ class AffiliateMarketing:
         self.service: Service = Service(GeckoDriverManager().install())
 
         # Initialize the browser
-        self.browser: webdriver.Firefox = webdriver.Firefox(
+        self.browser = webdriver.Firefox(
             service=self.service, options=self.options
         )
 
-        # Set the affiliate link
-        self.affiliate_link: str = affiliate_link
+        try:
+            # Set the Twitter account UUID
+            self.account_uuid: str = twitter_account_uuid
 
-        parsed_link = urlparse(self.affiliate_link)
-        if parsed_link.scheme not in ["http", "https"] or not parsed_link.netloc:
-            raise ValueError(
-                f"Affiliate link is invalid. Expected a full URL, got: {self.affiliate_link}"
-            )
+            # Set the Twitter account nickname
+            self.account_nickname: str = account_nickname
 
-        # Set the Twitter account UUID
-        self.account_uuid: str = twitter_account_uuid
+            # Set the Twitter topic
+            self.topic: str = topic
 
-        # Set the Twitter account nickname
-        self.account_nickname: str = account_nickname
-
-        # Set the Twitter topic
-        self.topic: str = topic
-
-        # Scrape the product information
-        self.scrape_product_information()
+            # Scrape the product information
+            self.scrape_product_information()
+        except Exception:
+            try:
+                self.quit()
+            except Exception:
+                pass
+            raise
 
     def scrape_product_information(self) -> None:
         """
         This method will be used to scrape the product
         information from the affiliate link.
         """
+        if self.browser is None:
+            raise RuntimeError("AffiliateMarketing browser is not initialized.")
         # Open the affiliate link
         self.browser.get(self.affiliate_link)
 
         # Get the product name
         product_title: str = self.browser.find_element(
             By.ID, AMAZON_PRODUCT_TITLE_ID
-        ).text
+        ).text.strip()
 
         # Get the features of the product
-        features: Any = self.browser.find_elements(By.ID, AMAZON_FEATURE_BULLETS_ID)
+        feature_elements: Any = self.browser.find_elements(
+            By.ID, AMAZON_FEATURE_BULLETS_ID
+        )
+        features: list[str] = [
+            element.text.strip()
+            for element in feature_elements
+            if getattr(element, "text", None) and element.text.strip()
+        ]
 
         if get_verbose():
             info(f"Product Title: {product_title}")
@@ -114,7 +126,7 @@ class AffiliateMarketing:
         self.product_title: str = product_title
 
         # Set the features
-        self.features: Any = features
+        self.features: list[str] = features
 
     def generate_response(self, prompt: str) -> str:
         """
@@ -157,20 +169,35 @@ class AffiliateMarketing:
             where (str): The platform where the pitch will be shared.
         """
         if where == "twitter":
-            # Initialize the Twitter class
+            pitch = getattr(self, "pitch", None)
+            if not isinstance(pitch, str) or not pitch.strip():
+                raise RuntimeError("No pitch has been generated yet; call generate_pitch() first.")
+            # Close our own browser before opening another Firefox instance with the same profile
+            self.quit()
+
             twitter: Twitter = Twitter(
                 self.account_uuid,
                 self.account_nickname,
                 self._fp_profile_path,
                 self.topic,
             )
-
-            # Share the pitch
-            twitter.post(self.pitch)
+            try:
+                # Share the pitch
+                twitter.post(pitch)
+            finally:
+                try:
+                    twitter_browser = getattr(twitter, "browser", None)
+                    if twitter_browser is not None:
+                        twitter.browser = None
+                        twitter_browser.quit()
+                except Exception:
+                    pass
 
     def quit(self) -> None:
         """
         This method will be used to quit the browser.
         """
-        # Quit the browser
-        self.browser.quit()
+        if getattr(self, "browser", None) is not None:
+            browser = self.browser
+            self.browser = None
+            browser.quit()

@@ -51,6 +51,39 @@ class EdgeTtsProviderTests(unittest.TestCase):
             self.assertGreater(output.stat().st_size, 0)
             convert.assert_called_once()
 
+    def test_edge_tts_finally_cleanup_permission_error_does_not_mask_error(self):
+        import classes.Tts as tts_module
+        from classes.Tts import TTS
+
+        class FailingCommunicate:
+            def __init__(self, text, voice):
+                pass
+
+            async def save(self, path):
+                raise RuntimeError("network timeout")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output = Path(tmpdir) / "voice.wav"
+            with patch.object(tts_module, "get_tts_provider", return_value="edge"), patch.object(
+                tts_module, "get_tts_voice", return_value="ko-KR-SunHiNeural"
+            ), patch.dict(
+                sys.modules, {"edge_tts": type("FakeEdgeModule", (), {"Communicate": FailingCommunicate})}
+            ), patch.object(
+                Path, "unlink", side_effect=PermissionError("antivirus lock")
+            ):
+                tts = TTS()
+                with self.assertRaisesRegex(RuntimeError, "network timeout"):
+                    tts.synthesize("한국어 뉴스 대본입니다.", str(output))
+
+    def test_run_async_enforces_timeout(self):
+        import classes.Tts as tts_module
+
+        async def _slow():
+            await asyncio.sleep(5)
+
+        with self.assertRaises(asyncio.TimeoutError):
+            tts_module._run_async(_slow(), timeout=0.05)
+
 
 if __name__ == "__main__":
     unittest.main()

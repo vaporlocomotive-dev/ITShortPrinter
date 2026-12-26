@@ -38,8 +38,11 @@ def _read_int_env(name: str, default: int) -> int:
 
 
 def _item_rank(item: dict, fallback: int) -> int:
+    raw = item.get("rank", fallback)
+    if isinstance(raw, bool):
+        return fallback
     try:
-        return int(item.get("rank", fallback))
+        return int(raw)
     except (TypeError, ValueError):
         return fallback
 
@@ -77,13 +80,22 @@ def append_upload_history(entry: dict) -> None:
         write_history(UPLOAD_HISTORY, history)
 
 
-def _reservation_key(item: dict) -> str:
-    return str(item.get("article_url") or item.get("article_title") or item.get("title") or item.get("video_path") or "")
+def _reservation_key(item: dict, title: str = "") -> str:
+    metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+    return str(
+        item.get("article_url")
+        or item.get("article_title")
+        or item.get("title")
+        or metadata.get("title")
+        or title
+        or item.get("video_path")
+        or ""
+    ).strip()
 
 
 def reserve_upload_item(item: dict, title: str) -> str | None:
     """Atomically reserve an article before YouTube API upload."""
-    reservation_key = _reservation_key(item)
+    reservation_key = _reservation_key(item, title)
     reservation = {
         "article_title": item.get("article_title") or title,
         "article_url": item.get("article_url"),
@@ -104,23 +116,26 @@ def reserve_upload_item(item: dict, title: str) -> str | None:
     return None
 
 
-def finalize_upload_reservation(item: dict, result: dict) -> None:
-    reservation_key = _reservation_key(item)
+def finalize_upload_reservation(item: dict, result: dict, title: str = "") -> None:
+    reservation_key = _reservation_key(item, title or str(result.get("title") or ""))
     with file_lock(UPLOAD_HISTORY_LOCK):
         history = load_history(UPLOAD_HISTORY)
         replaced = False
-        for idx, existing in enumerate(history):
-            if isinstance(existing, dict) and existing.get("reservation_key") == reservation_key:
-                history[idx] = result
-                replaced = True
-                break
+        if reservation_key:
+            for idx, existing in enumerate(history):
+                if isinstance(existing, dict) and existing.get("reservation_key") == reservation_key:
+                    history[idx] = result
+                    replaced = True
+                    break
         if not replaced and not duplicate_reason(result, history):
             history.append(result)
         write_history(UPLOAD_HISTORY, history)
 
 
-def clear_upload_reservation(item: dict) -> None:
-    reservation_key = _reservation_key(item)
+def clear_upload_reservation(item: dict, title: str = "") -> None:
+    reservation_key = _reservation_key(item, title)
+    if not reservation_key:
+        return
     with file_lock(UPLOAD_HISTORY_LOCK):
         history = [
             existing
@@ -155,11 +170,20 @@ def _load_manifest(manifest_path: Path) -> list[dict]:
     return selected
 
 
-def _quality_failed(item: dict) -> bool:
+def _quality_failed(item: dict, visibility: str = "unlisted") -> bool:
+    visibility_norm = (visibility or "unlisted").strip().lower()
     if item.get("placeholder_visuals_used") is True:
         return True
     if not _has_quality_fields(item):
+        if visibility_norm == "public":
+            return True
         return os.environ.get("ALLOW_UNREVIEWED_UPLOADS", "").strip().lower() not in {"1", "true", "yes"}
+    if visibility_norm == "public":
+        return (
+            item.get("review_quality_pass") is not True
+            or item.get("structure_quality_pass") is not True
+            or item.get("overall_quality_pass") is not True
+        )
     if item.get("review_quality_pass", True) is not True:
         return True
     if item.get("structure_quality_pass", True) is not True:
@@ -174,7 +198,7 @@ def _has_quality_fields(item: dict) -> bool:
     )
 
 
-def _quality_failure_reason(item: dict) -> str:
+def _quality_failure_reason(item: dict, visibility: str = "unlisted") -> str:
     if item.get("placeholder_visuals_used") is True:
         return "placeholder_visuals_used"
     if not _has_quality_fields(item):
@@ -183,13 +207,17 @@ def _quality_failure_reason(item: dict) -> str:
         return "review_quality_failed"
     if "structure_quality_pass" in item and item.get("structure_quality_pass") is not True:
         return "structure_quality_failed"
+    if (visibility or "unlisted").strip().lower() == "public" and not all(
+        key in item for key in ("review_quality_pass", "structure_quality_pass", "overall_quality_pass")
+    ):
+        return "quality_fields_incomplete"
     if "overall_quality_pass" not in item:
         return "quality_fields_incomplete"
     return "overall_quality_failed"
 
 
-def _skip_quality_failed_result(item: dict, video_path: str) -> dict:
-    reason = _quality_failure_reason(item)
+def _skip_quality_failed_result(item: dict, video_path: str, visibility: str = "unlisted") -> dict:
+    reason = _quality_failure_reason(item, visibility=visibility)
     return {
         "rank": item["rank"],
         "video_path": video_path,
@@ -240,7 +268,7 @@ def upload_manifest_with_api(
     print("UPLOAD_SOURCE_MANIFEST=", str(source_manifest), flush=True)
 
     channel_config = get_youtube_channel_config()
-    expected_channel_id = os.environ.get("EXPECTED_YOUTUBE_CHANNEL_ID", channel_config["id"])
+    expected_channel_id = os.environ.get("EXPECTED_YOUTUBE_CHANNEL_ID", "").strip() or channel_config["id"]
     if expected_channel_id:
         print("EXPECTED_YOUTUBE_CHANNEL_ID=", expected_channel_id, flush=True)
     if visibility == "public":
@@ -257,8 +285,8 @@ def upload_manifest_with_api(
         rank = item["rank"]
         raw_video_path = str(item.get("video_path") or "").strip()
         video_path = str(Path(raw_video_path).resolve()) if raw_video_path else ""
-        if _quality_failed(item):
-            result = _skip_quality_failed_result(item, video_path)
+        if _quality_failed(item, visibility=visibility):
+            result = _skip_quality_failed_result(item, video_path, visibility=visibility)
             results.append(result)
             _write_results(output_manifest, results)
             if update_archive:
@@ -318,12 +346,18 @@ def upload_manifest_with_api(
                 title=title,
                 description=desc,
                 visibility=visibility,
-                notify_subscribers=os.environ.get("YOUTUBE_NOTIFY_SUBSCRIBERS", "").lower()
+                notify_subscribers=os.environ.get("YOUTUBE_NOTIFY_SUBSCRIBERS", "").strip().lower()
                 in {"1", "true", "yes"},
                 expected_channel_id=expected_channel_id,
             )
         except Exception:
-            clear_upload_reservation(item)
+            try:
+                clear_upload_reservation(item, title)
+            except Exception as cleanup_exc:
+                print(
+                    f"UPLOAD_{rank}_RESERVATION_CLEANUP_FAILED|error={cleanup_exc}",
+                    flush=True,
+                )
             raise
         result = {
             "rank": rank,
@@ -342,9 +376,9 @@ def upload_manifest_with_api(
             "upload_provider": "youtube_api",
         }
         if update_history:
-            finalize_upload_reservation(item, result)
+            finalize_upload_reservation(item, result, title)
         else:
-            clear_upload_reservation(item)
+            clear_upload_reservation(item, title)
         results.append(result)
         _write_results(output_manifest, results)
         if update_archive:

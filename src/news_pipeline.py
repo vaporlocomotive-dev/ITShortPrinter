@@ -20,9 +20,11 @@ from config import get_default_text_model
 from config import get_news_pipeline_config
 from config import get_ollama_model
 from llm_provider import generate_text
+from news.ranker import is_channel_scope_excluded
 from status import info
 from status import warning
 from utils import DEFAULT_MAX_HTTP_BYTES
+from utils import _safe_close
 from utils import safe_http_get
 
 
@@ -245,10 +247,21 @@ class NewsPipeline:
         session: Optional[requests.Session] = None,
         config: Optional[dict] = None,
     ) -> None:
+        self._owns_session = session is None
         self.session = session or requests.Session()
         self.session.headers.update({"User-Agent": self.USER_AGENT})
         self.config = config or get_news_pipeline_config()
         self.processed_urls = set(get_processed_news_urls())
+
+    def close(self) -> None:
+        if self._owns_session and self.session is not None:
+            _safe_close(self.session)
+
+    def __enter__(self) -> "NewsPipeline":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
     def collect_ranked_articles(self) -> list[NewsArticle]:
         articles = []
@@ -267,7 +280,8 @@ class NewsPipeline:
             reverse=True,
         )
         selected_articles = ranked_articles[: self.config["max_selected_articles"]]
-        save_latest_news_candidates([asdict(article) for article in selected_articles])
+        if selected_articles:
+            save_latest_news_candidates([asdict(article) for article in selected_articles])
         return selected_articles
 
     def _get(
@@ -290,13 +304,26 @@ class NewsPipeline:
             "",
             str(xml_text or ""),
         ).lstrip("\ufeff \t\r\n")
-        parts = re.split(r"(<!\[CDATA\[.*?\]\]>)", cleaned, flags=re.DOTALL)
         entity_re = re.compile(
             r"&(?!amp;|lt;|gt;|apos;|quot;|#[0-9]+;|#x[0-9a-fA-F]+;)"
         )
-        for index in range(0, len(parts), 2):
-            parts[index] = entity_re.sub("&amp;", parts[index])
-        return "".join(parts)
+        out: list[str] = []
+        pos = 0
+        length = len(cleaned)
+        while pos < length:
+            cdata_start = cleaned.find("<![CDATA[", pos)
+            if cdata_start == -1:
+                out.append(entity_re.sub("&amp;", cleaned[pos:]))
+                break
+            cdata_end = cleaned.find("]]>", cdata_start + 9)
+            if cdata_end == -1:
+                out.append(entity_re.sub("&amp;", cleaned[pos:]))
+                break
+            if cdata_start > pos:
+                out.append(entity_re.sub("&amp;", cleaned[pos:cdata_start]))
+            out.append(cleaned[cdata_start : cdata_end + 3])
+            pos = cdata_end + 3
+        return "".join(out)
 
     @staticmethod
     def _atom_entry_link(item: ElementTree.Element) -> str:
@@ -374,6 +401,13 @@ class NewsPipeline:
         info(f"Collected {len(articles)} news candidates from {source}.")
         return articles
 
+    @staticmethod
+    def _resolved_response_url(response, fallback_url: str) -> str:
+        final_url = getattr(response, "url", None)
+        if isinstance(final_url, str) and final_url.strip():
+            return final_url.strip()
+        return fallback_url
+
     def _fetch_rss_urls(
         self,
         rss_url: str,
@@ -381,9 +415,14 @@ class NewsPipeline:
         allowed_domains: set[str],
     ) -> list[str]:
         response = self._get(rss_url, timeout=20)
-        response.raise_for_status()
+        try:
+            response.raise_for_status()
+            base_url = self._resolved_response_url(response, rss_url)
+            xml_text = response.text
+        finally:
+            _safe_close(response)
 
-        root = ElementTree.fromstring(self._escape_unsupported_xml_entities(response.text))
+        root = ElementTree.fromstring(self._escape_unsupported_xml_entities(xml_text))
         urls = []
         items = root.findall(".//item")
         if not items:
@@ -393,7 +432,7 @@ class NewsPipeline:
             if not link:
                 link = self._atom_entry_link(item)
             if link:
-                link = urljoin(rss_url, link.strip())
+                link = urljoin(base_url, link.strip())
             if link and self._is_valid_candidate_url(source, link, allowed_domains):
                 urls.append(link)
         return urls
@@ -405,11 +444,19 @@ class NewsPipeline:
         allowed_domains: set[str],
     ) -> list[str]:
         response = self._get(homepage_url, timeout=20)
-        response.raise_for_status()
+        try:
+            response.raise_for_status()
+            base_url = self._resolved_response_url(response, homepage_url)
+            page_text = response.text
+        finally:
+            _safe_close(response)
 
         urls = []
-        for href in self._extract_anchor_hrefs(response.text):
-            absolute_url = urljoin(homepage_url, href.strip())
+        for href in self._extract_anchor_hrefs(page_text):
+            try:
+                absolute_url = urljoin(base_url, href.strip())
+            except ValueError:
+                continue
             if not self._is_valid_candidate_url(source, absolute_url, allowed_domains):
                 continue
             urls.append(absolute_url)
@@ -422,7 +469,10 @@ class NewsPipeline:
         candidate_url: str,
         allowed_domains: set[str],
     ) -> bool:
-        parsed = urlparse(candidate_url)
+        try:
+            parsed = urlparse(candidate_url)
+        except ValueError:
+            return False
         if parsed.scheme not in {"http", "https"}:
             return False
         netloc = parsed.netloc.lower()
@@ -519,8 +569,33 @@ class NewsPipeline:
 
     def _fetch_article(self, source: str, url: str) -> Optional[NewsArticle]:
         response = self._get(url, timeout=20)
-        response.raise_for_status()
-        document = response.text
+        try:
+            response.raise_for_status()
+            document = response.text
+            base_url = self._resolved_response_url(response, url)
+        finally:
+            _safe_close(response)
+        allowed_domains = self.SOURCE_CONFIG.get(source, {}).get("allowed_domains") or set()
+        if allowed_domains and source != "google_news_technology":
+            parsed_final = urlparse(base_url)
+            try:
+                final_port = parsed_final.port
+            except ValueError:
+                final_port = -1
+            expected_default_port = 443 if parsed_final.scheme == "https" else 80
+            final_host = (parsed_final.hostname or "").lower()
+            if (
+                parsed_final.scheme not in {"http", "https"}
+                or parsed_final.username is not None
+                or parsed_final.password is not None
+                or "@" in parsed_final.netloc
+                or final_port not in (None, expected_default_port)
+                or final_host not in allowed_domains
+            ):
+                warning(
+                    f"Refusing off-domain redirected article for {source}: {base_url}"
+                )
+                return None
 
         title = self._extract_title(document)
         published_at = self._extract_published_at(document, source)
@@ -528,7 +603,7 @@ class NewsPipeline:
         summary = self._extract_summary(document, content)
         image_url = self._extract_image_url(document)
         if image_url:
-            image_url = urljoin(url, image_url)
+            image_url = urljoin(base_url, image_url)
         category = self._extract_category(document, source)
 
         if not title or not content:
@@ -539,6 +614,16 @@ class NewsPipeline:
             content=content,
             summary=summary,
             published_at=published_at,
+        ):
+            return None
+
+        if is_channel_scope_excluded(
+            {
+                "title": title,
+                "summary": summary,
+                "content": content,
+                "raw_excerpt": summary,
+            }
         ):
             return None
 
@@ -870,18 +955,25 @@ class NewsPipeline:
             if meta:
                 candidate_values.append(meta)
 
-        text_blob = self._html_to_text(document)
-        if source == "zdnet_korea":
-            match = re.search(r"입력\s*:\s*(\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2})", text_blob)
-            if match:
-                candidate_values.append(match.group(1))
-
         for value in candidate_values:
             parsed_value = self._parse_datetime(value)
             if parsed_value is not None:
                 return parsed_value.isoformat()
 
-        return datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+        if source == "zdnet_korea":
+            text_blob = self._html_to_text(document)
+            match = re.search(r"입력\s*:\s*(\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2})", text_blob)
+            if match:
+                try:
+                    raw_kst = re.sub(r"\s+", " ", match.group(1))
+                    kst_dt = datetime.strptime(raw_kst, "%Y/%m/%d %H:%M").replace(
+                        tzinfo=timezone(timedelta(hours=9))
+                    )
+                    return kst_dt.astimezone(timezone.utc).replace(tzinfo=None).isoformat()
+                except ValueError:
+                    pass
+
+        return ""
 
     def _extract_content(self, document: str, source: str) -> str:
         selectors = []
@@ -1079,8 +1171,11 @@ class NewsPipeline:
             "대표이사",
         )
 
-        for keyword in self.config["priority_keywords"]:
-            if keyword.lower() in full_text:
+        for keyword in self.config.get("priority_keywords", []):
+            if not isinstance(keyword, str):
+                continue
+            cleaned_keyword = keyword.strip().lower()
+            if cleaned_keyword and cleaned_keyword in full_text:
                 score += 3
 
         if any(token in full_text for token in launch_tokens):
@@ -1512,36 +1607,38 @@ Content:
 
     def _extract_anchor_hrefs(self, document: str) -> list[str]:
         return [
-            html.unescape(match.group(1))
+            html.unescape(match.group(2))
             for match in re.finditer(
-                r"<a\b[^>]*href=['\"]([^'\"]+)['\"]",
+                r"""<a\b[^>]*?(?<![a-z0-9_-])href\s*=\s*(["'])((?:(?!\1).)+)\1""",
                 document,
-                flags=re.IGNORECASE,
+                flags=re.IGNORECASE | re.DOTALL,
             )
         ]
 
     def _extract_meta_content(self, document: str, attr_value: str, attr_name: str) -> str:
+        escaped_name = re.escape(attr_name)
+        escaped_value = re.escape(attr_value)
         pattern = (
-            r"<meta\b[^>]*"
-            + attr_name
-            + r"=['\"]"
-            + re.escape(attr_value)
-            + r"['\"][^>]*content=['\"]([^'\"]+)['\"][^>]*>"
+            r"<meta\b[^>]*?(?<![a-z0-9_-])"
+            + escaped_name
+            + r"""\s*=\s*(["'])"""
+            + escaped_value
+            + r"""\1[^>]*?(?<![a-z0-9_-])content\s*=\s*(["'])((?:(?!\2).)+)\2[^>]*>"""
         )
-        match = re.search(pattern, document, flags=re.IGNORECASE)
+        match = re.search(pattern, document, flags=re.IGNORECASE | re.DOTALL)
         if match:
-            return html.unescape(match.group(1))
+            return html.unescape(match.group(3))
 
         fallback_pattern = (
-            r"<meta\b[^>]*content=['\"]([^'\"]+)['\"][^>]*"
-            + attr_name
-            + r"=['\"]"
-            + re.escape(attr_value)
-            + r"['\"][^>]*>"
+            r"""<meta\b[^>]*?(?<![a-z0-9_-])content\s*=\s*(["'])((?:(?!\1).)+)\1[^>]*?(?<![a-z0-9_-])"""
+            + escaped_name
+            + r"""\s*=\s*(["'])"""
+            + escaped_value
+            + r"""\3[^>]*>"""
         )
-        match = re.search(fallback_pattern, document, flags=re.IGNORECASE)
+        match = re.search(fallback_pattern, document, flags=re.IGNORECASE | re.DOTALL)
         if match:
-            return html.unescape(match.group(1))
+            return html.unescape(match.group(2))
         return ""
 
     def _extract_first_tag_text(self, document: str, tag_name: str) -> str:
@@ -1556,13 +1653,13 @@ Content:
 
     def _extract_tag_attribute(self, document: str, tag_name: str, attribute: str) -> str:
         match = re.search(
-            rf"<{tag_name}\b[^>]*\b{attribute}=['\"]([^'\"]+)['\"]",
+            rf"""<{re.escape(tag_name)}\b[^>]*?(?<![a-z0-9_-]){re.escape(attribute)}\s*=\s*(["'])((?:(?!\1).)+)\1""",
             document,
             flags=re.IGNORECASE | re.DOTALL,
         )
         if not match:
             return ""
-        return html.unescape(match.group(1))
+        return html.unescape(match.group(2))
 
     def _extract_container(self, document: str, selector: tuple) -> str:
         if selector[0] == "tag":

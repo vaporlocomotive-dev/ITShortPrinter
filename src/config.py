@@ -1,5 +1,7 @@
-import os
+import copy
 import json
+import math
+import os
 
 try:
     from termcolor import colored
@@ -15,14 +17,14 @@ def get_config_path() -> str:
     return os.path.join(ROOT_DIR, "config.json")
 
 
-# Cache of the parsed config keyed by (path, mtime) so the dozens of getter
-# functions don't re-read and re-parse config.json on every single call. The
-# mtime check keeps live edits picked up without an explicit cache reset.
-_config_cache: tuple[str, float, dict] | None = None
+# Cache of the parsed config keyed by (path, (mtime_ns, size)) so the dozens of
+# getter functions don't re-read and re-parse config.json on every single call.
+# Checking both mtime_ns and size catches rapid same-tick edits too.
+_config_cache: tuple[str, tuple[int, int], dict] | None = None
 
 
 def load_config() -> dict:
-    """Load the project config file (cached, invalidated on file mtime change)."""
+    """Load the project config file (cached, invalidated on file mtime_ns/size change)."""
     global _config_cache
 
     config_path = get_config_path()
@@ -34,17 +36,18 @@ def load_config() -> dict:
             return {}
 
     try:
-        mtime = os.path.getmtime(config_path)
+        st = os.stat(config_path)
+        file_sig = (st.st_mtime_ns, st.st_size)
     except OSError:
-        mtime = -1.0
+        file_sig = (-1, -1)
 
     if (
         _config_cache is not None
         and _config_cache[0] == config_path
-        and _config_cache[1] == mtime
+        and _config_cache[1] == file_sig
     ):
-        # Return a copy so callers mutating the result can't corrupt the cache.
-        return dict(_config_cache[2])
+        # Return a deep copy so callers mutating nested dicts/lists can't corrupt the cache.
+        return copy.deepcopy(_config_cache[2])
 
     with open(config_path, "r", encoding="utf-8") as file:
         data = json.load(file)
@@ -52,8 +55,8 @@ def load_config() -> dict:
     if not isinstance(data, dict):
         data = {}
 
-    _config_cache = (config_path, mtime, data)
-    return dict(data)
+    _config_cache = (config_path, file_sig, data)
+    return copy.deepcopy(data)
 
 
 def get_config_value(key: str, default=None):
@@ -67,18 +70,25 @@ def load_env_file(path: str | None = None, override: bool = False) -> None:
     if not os.path.exists(env_path):
         return
 
-    with open(env_path, "r", encoding="utf-8") as file:
-        for raw_line in file:
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, value = line.split("=", 1)
-            key = key.strip()
-            value = value.strip().strip('"').strip("'")
-            if not key:
-                continue
-            if override or key not in os.environ:
-                os.environ[key] = value
+    try:
+        with open(env_path, "r", encoding="utf-8-sig") as file:
+            for raw_line in file:
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                key = key.strip()
+                if key.startswith("export "):
+                    key = key[len("export "):].strip()
+                value = value.strip()
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                    value = value[1:-1]
+                if not key:
+                    continue
+                if override or key not in os.environ:
+                    os.environ[key] = value
+    except (OSError, UnicodeDecodeError):
+        return
 
 
 def get_env_var(name: str, default: str = "") -> str:
@@ -114,10 +124,11 @@ def assert_folder_structure() -> None:
         None
     """
     # Create the .mp folder
-    if not os.path.exists(os.path.join(ROOT_DIR, ".mp")):
+    mp_dir = os.path.join(ROOT_DIR, ".mp")
+    if not os.path.exists(mp_dir):
         if get_verbose():
-            print(colored(f"=> Creating .mp folder at {os.path.join(ROOT_DIR, '.mp')}", "green"))
-        os.makedirs(os.path.join(ROOT_DIR, ".mp"))
+            print(colored(f"=> Creating .mp folder at {mp_dir}", "green"))
+        os.makedirs(mp_dir, exist_ok=True)
 
 def get_first_time_running() -> bool:
     """
@@ -135,7 +146,29 @@ def get_email_credentials() -> dict:
     Returns:
         credentials (dict): The email credentials
     """
-    return get_config_value("email", {})
+    raw = get_config_value("email", {})
+    return raw if isinstance(raw, dict) else {}
+
+def _coerce_bool_config(value, default: bool) -> bool:
+    """Parse explicit config booleans without treating strings like "false" as True."""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            return default
+        return value != 0
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if not normalized:
+            return default
+        if normalized in {"1", "true", "yes", "y", "on"}:
+            return True
+        if normalized in {"0", "false", "no", "n", "off"}:
+            return False
+    return default
+
 
 def get_verbose() -> bool:
     """
@@ -144,7 +177,7 @@ def get_verbose() -> bool:
     Returns:
         verbose (bool): The verbose flag
     """
-    return bool(load_config().get("verbose", False))
+    return _coerce_bool_config(load_config().get("verbose", False), False)
 
 def get_firefox_profile_path() -> str:
     """
@@ -162,7 +195,7 @@ def get_headless() -> bool:
     Returns:
         headless (bool): The headless flag
     """
-    return bool(get_config_value("headless", False))
+    return _coerce_bool_config(get_config_value("headless", False), False)
 
 def get_ollama_base_url() -> str:
     """
@@ -199,7 +232,10 @@ def get_text_provider() -> str:
     env_provider = get_env_var("TEXT_PROVIDER", "").strip()
     if env_provider:
         return env_provider.lower()
-    return str(load_config().get("text_provider", "ollama")).strip().lower()
+    raw = load_config().get("text_provider")
+    if raw is None:
+        return "ollama"
+    return str(raw).strip().lower() or "ollama"
 
 
 def get_hermes_model() -> str:
@@ -207,7 +243,10 @@ def get_hermes_model() -> str:
     env_model = get_env_var("HERMES_TEXT_MODEL", "").strip()
     if env_model:
         return env_model
-    return str(load_config().get("hermes_model", "gpt-5.6-sol")).strip() or "gpt-5.6-sol"
+    raw = load_config().get("hermes_model")
+    if raw is None:
+        return "gpt-5.6-sol"
+    return str(raw).strip() or "gpt-5.6-sol"
 
 
 def get_hermes_provider() -> str:
@@ -215,7 +254,10 @@ def get_hermes_provider() -> str:
     env_provider = get_env_var("HERMES_TEXT_PROVIDER", "").strip()
     if env_provider:
         return env_provider
-    return str(load_config().get("hermes_provider", "")).strip()
+    raw = load_config().get("hermes_provider")
+    if raw is None:
+        return ""
+    return str(raw).strip()
 
 
 def get_default_text_model() -> str:
@@ -237,7 +279,7 @@ def get_script_review_enabled() -> bool:
     if env_value:
         return env_value not in ("0", "false", "no", "off")
 
-    return bool(get_config_value("script_review_enabled", True))
+    return _coerce_bool_config(get_config_value("script_review_enabled", True), True)
 
 
 def get_script_review_model() -> str:
@@ -320,7 +362,10 @@ def get_image_provider() -> str:
     if env_provider:
         return env_provider.lower()
 
-    return str(get_config_value("image_provider", "gemini")).lower()
+    raw = get_config_value("image_provider")
+    if raw is None:
+        return "gemini"
+    return str(raw).strip().lower() or "gemini"
 
 
 def get_max_image_prompts() -> int:
@@ -331,17 +376,23 @@ def get_max_image_prompts() -> int:
         max_prompts (int): Prompt cap
     """
     value = get_config_value("max_image_prompts", 5)
+    if isinstance(value, bool):
+        return 5
     try:
         return max(1, int(value))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 5
 
 
 def _coerce_float_config(key: str, default: float, minimum: float, maximum: float) -> float:
     value = get_config_value(key, default)
+    if isinstance(value, bool):
+        return default
     try:
         parsed = float(value)
     except (TypeError, ValueError):
+        return default
+    if not math.isfinite(parsed):
         return default
     return min(maximum, max(minimum, parsed))
 
@@ -373,7 +424,14 @@ def get_threads() -> int:
     Returns:
         threads (int): Amount of threads
     """
-    return int(load_config().get("threads", 2))
+    value = load_config().get("threads", 2)
+    if isinstance(value, bool):
+        return 2
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return 2
+    return max(1, parsed)
     
 def get_zip_url() -> str:
     """
@@ -391,7 +449,7 @@ def get_is_for_kids() -> bool:
     Returns:
         is_for_kids (bool): The is for kids flag
     """
-    return bool(get_config_value("is_for_kids", False))
+    return _coerce_bool_config(get_config_value("is_for_kids", False), False)
 
 def get_google_maps_scraper_zip_url() -> str:
     """
@@ -418,7 +476,17 @@ def get_scraper_timeout() -> int:
     Returns:
         timeout (int): The timeout
     """
-    return get_config_value("scraper_timeout", 300) or 300
+    value = get_config_value("scraper_timeout", 300)
+    if isinstance(value, bool):
+        return 300
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return 300
+    if not math.isfinite(parsed) or parsed <= 0:
+        return 300
+    result = int(parsed)
+    return result if result > 0 else 300
 
 def get_outreach_message_subject() -> str:
     """
@@ -455,7 +523,10 @@ def get_tts_provider() -> str:
     Returns:
         provider (str): The TTS provider. "edge" uses Microsoft Edge TTS, "kitten" uses KittenTTS, "silent" writes a valid silent WAV for smoke tests.
     """
-    return get_config_value("tts_provider", "edge")
+    raw = get_config_value("tts_provider", "edge")
+    if raw is None:
+        return "edge"
+    return str(raw).strip().lower() or "edge"
 
 def get_assemblyai_api_key() -> str:
     """
@@ -473,7 +544,10 @@ def get_stt_provider() -> str:
     Returns:
         provider (str): The STT provider
     """
-    return get_config_value("stt_provider", "local_whisper")
+    raw = get_config_value("stt_provider", "local_whisper")
+    if raw is None:
+        return "local_whisper"
+    return str(raw).strip().lower() or "local_whisper"
 
 def get_whisper_model() -> str:
     """
@@ -505,9 +579,11 @@ def get_whisper_compute_type() -> str:
 def get_subtitle_max_chars() -> int:
     """Return the preferred maximum characters per rendered subtitle chunk."""
     value = get_config_value("subtitle_max_chars", 24)
+    if isinstance(value, bool):
+        return 24
     try:
         return min(40, max(10, int(value)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 24
 
 
@@ -522,9 +598,30 @@ def equalize_subtitles(srt_path: str, max_chars: int = 24) -> None:
     Returns:
         None
     """
+    import time
+    from uuid import uuid4
     import srt_equalizer
 
-    srt_equalizer.equalize_srt_file(srt_path, srt_path, max_chars)
+    parent_dir = os.path.dirname(os.path.abspath(srt_path)) or "."
+    base_name = os.path.basename(srt_path)
+    tmp_path = os.path.join(parent_dir, f".{base_name}.{os.getpid()}.{uuid4().hex[:8]}.tmp")
+    try:
+        srt_equalizer.equalize_srt_file(srt_path, tmp_path, max_chars)
+        for attempt in range(5):
+            try:
+                os.replace(tmp_path, srt_path)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
     
 def get_font() -> str:
     """
@@ -561,10 +658,14 @@ def get_script_sentence_length() -> int:
     Returns:
         length (int): Length of script's sentence
     """
-    config_json = load_config()
-    if config_json.get("script_sentence_length") is not None:
-        return config_json["script_sentence_length"]
-    return 6
+    value = load_config().get("script_sentence_length")
+    if value is None or isinstance(value, bool):
+        return 6
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return 6
+    return max(1, parsed)
 
 def get_news_pipeline_config() -> dict:
     """
@@ -651,16 +752,27 @@ def get_news_pipeline_config() -> dict:
     if not isinstance(raw_weights, dict):
         raw_weights = {}
     scoring_weights = defaults["scoring_weights"].copy()
-    for key in scoring_weights:
+    for key, default_weight in defaults["scoring_weights"].items():
+        raw_value = raw_weights.get(key, default_weight)
+        if isinstance(raw_value, bool):
+            continue
         try:
-            scoring_weights[key] = float(raw_weights.get(key, scoring_weights[key]))
+            parsed_weight = float(raw_value)
         except (TypeError, ValueError):
-            pass
+            continue
+        if not math.isfinite(parsed_weight):
+            continue
+        scoring_weights[key] = min(1.0, max(0.0, parsed_weight))
+    if sum(scoring_weights.values()) <= 0:
+        scoring_weights = defaults["scoring_weights"].copy()
 
     def read_int(key: str) -> int:
+        raw_val = raw_config.get(key, defaults[key])
+        if isinstance(raw_val, bool):
+            return defaults[key]
         try:
-            return max(1, int(raw_config.get(key, defaults[key])))
-        except (TypeError, ValueError):
+            return max(1, int(raw_val))
+        except (TypeError, ValueError, OverflowError):
             return defaults[key]
 
     raw_priority_keywords = raw_config.get(
@@ -669,17 +781,27 @@ def get_news_pipeline_config() -> dict:
     )
     if not isinstance(raw_priority_keywords, list):
         raw_priority_keywords = defaults["priority_keywords"].copy()
+    priority_keywords = []
+    for keyword in raw_priority_keywords:
+        if not isinstance(keyword, str):
+            continue
+        cleaned_keyword = keyword.strip()
+        if cleaned_keyword and cleaned_keyword not in priority_keywords:
+            priority_keywords.append(cleaned_keyword)
 
     return {
-        "enabled": bool(raw_config.get("enabled", defaults["enabled"])),
+        "enabled": _coerce_bool_config(
+            raw_config.get("enabled", defaults["enabled"]), defaults["enabled"]
+        ),
         "max_article_age_hours": read_int("max_article_age_hours"),
         "max_candidates_per_source": read_int("max_candidates_per_source"),
         "max_selected_articles": read_int("max_selected_articles"),
-        "use_llm_scoring": bool(
-            raw_config.get("use_llm_scoring", defaults["use_llm_scoring"])
+        "use_llm_scoring": _coerce_bool_config(
+            raw_config.get("use_llm_scoring", defaults["use_llm_scoring"]),
+            defaults["use_llm_scoring"],
         ),
         "sources": sources,
-        "priority_keywords": raw_priority_keywords,
+        "priority_keywords": priority_keywords,
         "scoring_weights": scoring_weights,
     }
 
@@ -718,10 +840,16 @@ def get_youtube_feedback_config() -> dict:
         raw = {}
 
     def number(key: str, default: float) -> float:
+        raw_val = raw.get(key, default)
+        if isinstance(raw_val, bool):
+            return default
         try:
-            return float(raw.get(key, default))
+            parsed = float(raw_val)
         except (TypeError, ValueError):
             return default
+        if not math.isfinite(parsed):
+            return default
+        return parsed
 
     minimum_sample = max(2, min(100, int(number("minimum_sample", 5))))
     shrinkage = max(1.0, min(100.0, number("shrinkage", 10.0)))
@@ -778,21 +906,27 @@ def get_post_bridge_config() -> dict:
     normalized_account_ids = []
     if isinstance(raw_account_ids, list):
         for account_id in raw_account_ids:
+            if isinstance(account_id, bool):
+                continue
             try:
                 normalized_account_ids.append(int(account_id))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
 
-    api_key = str(raw_config.get("api_key", "")).strip()
+    raw_api_key = raw_config.get("api_key")
+    api_key = str(raw_api_key).strip() if raw_api_key is not None else ""
     if not api_key:
-        api_key = os.environ.get("POST_BRIDGE_API_KEY", "").strip()
+        api_key = get_env_var("POST_BRIDGE_API_KEY", "").strip()
 
     return {
-        "enabled": bool(raw_config.get("enabled", defaults["enabled"])),
+        "enabled": _coerce_bool_config(
+            raw_config.get("enabled", defaults["enabled"]), defaults["enabled"]
+        ),
         "api_key": api_key,
         "platforms": normalized_platforms,
         "account_ids": normalized_account_ids,
-        "auto_crosspost": bool(
-            raw_config.get("auto_crosspost", defaults["auto_crosspost"])
+        "auto_crosspost": _coerce_bool_config(
+            raw_config.get("auto_crosspost", defaults["auto_crosspost"]),
+            defaults["auto_crosspost"],
         ),
     }

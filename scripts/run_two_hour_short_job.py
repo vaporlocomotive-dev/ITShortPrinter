@@ -9,7 +9,13 @@ import time
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from project_paths import project_root  # noqa: E402
+
+ROOT = project_root()
 SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
@@ -20,7 +26,7 @@ from classes.youtube_review import (  # noqa: E402
     review_archive_status,
 )
 from config import get_subtitle_max_chars  # noqa: E402
-from news.archive import init_archive  # noqa: E402
+from news.archive import init_archive, parse_article_payload  # noqa: E402
 from news.collector import (  # noqa: E402
     collect_product_launch_news,
     collect_ranked_news,
@@ -40,6 +46,7 @@ from news.ranker import (  # noqa: E402
     is_channel_scope_excluded,
     select_portfolio_articles,
 )
+from news.sources import PRODUCT_LAUNCH_SOURCES  # noqa: E402
 
 JOB_DIR = ROOT / ".mp" / "two_hour_job"
 LOCK_FILE = JOB_DIR / "run.lock"
@@ -302,16 +309,15 @@ def _history_keys(history: list[dict]) -> tuple[set[str], set[str]]:
 
 
 def _row_to_archive_article(row: sqlite3.Row) -> dict[str, Any]:
-    try:
-        article = json.loads(row["payload_json"] or "{}")
-    except json.JSONDecodeError:
-        article = {}
+    article = parse_article_payload(row["payload_json"])
+    row_source_id = row["source_id"] if "source_id" in row.keys() else ""
     article.update(
         {
             "id": row["id"],
             "title": article.get("title") or row["title"],
             "url": article.get("url") or row["url"] or row["canonical_url"],
             "canonical_url": article.get("canonical_url") or row["canonical_url"] or row["url"],
+            "source_id": article.get("source_id") or row_source_id,
             "source_name": article.get("source_name") or row["source_name"],
             "shorts_score": article.get("shorts_score") if article.get("shorts_score") is not None else row["shorts_score"],
             "event_type": article.get("event_type") or row["event_type"],
@@ -322,8 +328,21 @@ def _row_to_archive_article(row: sqlite3.Row) -> dict[str, Any]:
     return article
 
 
+_PRODUCT_LAUNCH_SOURCE_IDS = {
+    _norm(s.get("id", "")) for s in PRODUCT_LAUNCH_SOURCES if s.get("id")
+}
+_PRODUCT_LAUNCH_SOURCE_NAMES = {
+    _norm(s.get("name", "")) for s in PRODUCT_LAUNCH_SOURCES if s.get("name")
+}
+
+
 def _is_dedicated_product_launch_archive_source(article: dict[str, Any]) -> bool:
+    source_id = _norm(_article_get(article, "source_id", ""))
     source = _norm(_article_get(article, "source_name", ""))
+    if source_id and source_id in _PRODUCT_LAUNCH_SOURCE_IDS:
+        return True
+    if source and source in _PRODUCT_LAUNCH_SOURCE_NAMES:
+        return True
     return (
         "product launch" in source
         or "product_launch" in source
@@ -346,12 +365,12 @@ def _archive_fallback_candidates(
     canonical_used_urls = set(used_urls)
     for used_url in used_urls:
         canonical_used_urls.update(article_urls({"url": used_url}))
-    con = sqlite3.connect(ARCHIVE_DB)
+    con = sqlite3.connect(ARCHIVE_DB, timeout=30.0)
     con.row_factory = sqlite3.Row
     try:
         rows = con.execute(
             """
-            SELECT id, payload_json, title, url, canonical_url, source_name,
+            SELECT id, payload_json, title, url, canonical_url, source_id, source_name,
                    shorts_score, event_type, published_at, fetched_at, archived_at
             FROM articles
             WHERE shorts_video_status = 'not_generated'
@@ -383,25 +402,71 @@ def _archive_fallback_candidates(
     return candidates
 
 
+def _archive_needs_review_keys() -> tuple[set[str], set[str], set[str]]:
+    if not ARCHIVE_DB.exists():
+        return set(), set(), set()
+
+    review_ids: set[str] = set()
+    review_urls: set[str] = set()
+    review_titles: set[str] = set()
+
+    con = sqlite3.connect(ARCHIVE_DB, timeout=30.0)
+    con.row_factory = sqlite3.Row
+    try:
+        rows = con.execute(
+            """
+            SELECT id, url, canonical_url, title
+            FROM articles
+            WHERE shorts_video_status = 'needs_review'
+            """
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return set(), set(), set()
+    finally:
+        con.close()
+
+    for row in rows:
+        row_id = str(row["id"] or "").strip()
+        if row_id:
+            review_ids.add(row_id)
+        review_urls.update(
+            article_urls({"url": row["url"], "canonical_url": row["canonical_url"]})
+        )
+        title_norm = _norm(row["title"])
+        if title_norm:
+            review_titles.add(title_norm)
+    return review_ids, review_urls, review_titles
+
+
 def select_next_article(limit: int, topic: str = "") -> Any:
     articles = _collect_articles_for_topic(limit=limit, topic=topic)
     with file_lock(UPLOAD_HISTORY_LOCK):
         history = load_upload_history()
     used_urls, used_titles = _history_keys(history)
+    needs_review_ids, needs_review_urls, needs_review_titles = _archive_needs_review_keys()
 
     candidates = []
     seen = set()
     for article in articles:
-        if is_channel_scope_excluded(_article_to_dict(article)):
+        article_dict = _article_to_dict(article)
+        if is_channel_scope_excluded(article_dict):
             print(f"SKIP_CHANNEL_SCOPE|title={_article_get(article, 'title', '')}", flush=True)
             continue
         title = _norm(_article_get(article, "title", ""))
         url = _norm(_article_get(article, "url", ""))
+        article_id = str(_article_get(article, "id", "") or "").strip()
         key = url or title
         if not key or key in seen:
             continue
         seen.add(key)
-        reason = duplicate_reason(_article_to_dict(article), history)
+        if (
+            (article_id and article_id in needs_review_ids)
+            or bool(article_urls(article_dict) & needs_review_urls)
+            or (title and title in needs_review_titles)
+        ):
+            print(f"SKIP_ARCHIVE_NEEDS_REVIEW|title={_article_get(article, 'title', '')}", flush=True)
+            continue
+        reason = duplicate_reason(article_dict, history)
         if reason == "url" or (url and url in used_urls):
             print(f"SKIP_ALREADY_UPLOADED|match=url|title={_article_get(article, 'title', '')}", flush=True)
             continue
@@ -441,6 +506,23 @@ def select_next_article(limit: int, topic: str = "") -> Any:
     raise RuntimeError(f"No unused Shorts-friendly article candidates found{topic_suffix}")
 
 
+def _unlink_lock_file(path: Path) -> bool:
+    """Best-effort lock removal with short retries for Windows file locks."""
+    for attempt in range(8):
+        try:
+            path.unlink()
+            return True
+        except FileNotFoundError:
+            return True
+        except PermissionError:
+            if attempt == 7:
+                return False
+            time.sleep(0.01 * (attempt + 1))
+        except OSError:
+            return False
+    return False
+
+
 def acquire_lock(lock_ttl_minutes: int) -> bool:
     global _LOCK_OWNER_TOKEN
     JOB_DIR.mkdir(parents=True, exist_ok=True)
@@ -477,20 +559,28 @@ def acquire_lock(lock_ttl_minutes: int) -> bool:
                         continue
                 elif LOCK_FILE.stat().st_mtime_ns != stale_mtime_ns:
                     continue
-                LOCK_FILE.unlink()
             except FileNotFoundError:
                 pass
             except Exception:
                 print(f"LOCK_STALE_UNLINK_SKIPPED|reason=owner_check_failed|path={LOCK_FILE}", flush=True)
                 return False
+            if not _unlink_lock_file(LOCK_FILE):
+                print(f"LOCK_STALE_UNLINK_SKIPPED|reason=permission_denied|path={LOCK_FILE}", flush=True)
+                return False
             continue
-        with os.fdopen(fd, "w", encoding="utf-8") as lock_file:
-            json.dump(
-                {"pid": os.getpid(), "started_at": _now(), "owner_token": owner_token},
-                lock_file,
-                ensure_ascii=False,
-                indent=2,
-            )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as lock_file:
+                json.dump(
+                    {"pid": os.getpid(), "started_at": _now(), "owner_token": owner_token},
+                    lock_file,
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                lock_file.flush()
+                os.fsync(lock_file.fileno())
+        except Exception:
+            _unlink_lock_file(LOCK_FILE)
+            raise
         _LOCK_OWNER_TOKEN = owner_token
         return True
     print(f"LOCK_ACTIVE|reason=contention|path={LOCK_FILE}", flush=True)
@@ -515,9 +605,8 @@ def release_lock() -> None:
         _LOCK_OWNER_TOKEN = None
         return
     try:
-        LOCK_FILE.unlink()
-    except FileNotFoundError:
-        pass
+        if not _unlink_lock_file(LOCK_FILE):
+            print(f"LOCK_RELEASE_SKIPPED|reason=permission_denied|path={LOCK_FILE}", flush=True)
     finally:
         _LOCK_OWNER_TOKEN = None
 
@@ -562,7 +651,7 @@ def write_single_item_manifest(article: Any, video_path: str, youtube: Any) -> P
     }
     manifest_item.update(review_fields)
     manifest_item.update(structure_fields)
-    run_manifest = RUN_MANIFEST_DIR / f"manifest_{int(time.time())}_{os.getpid()}.json"
+    run_manifest = RUN_MANIFEST_DIR / f"manifest_{time.time_ns()}_{os.getpid()}.json"
     atomic_write_json(run_manifest, [manifest_item])
     atomic_write_json(
         LATEST_MANIFEST,
@@ -593,7 +682,12 @@ def upload_manifest(manifest_path: Path, visibility: str) -> int:
         }
     )
     print(f"UPLOAD_SCRIPT={script.name}|visibility={visibility}", flush=True)
-    return subprocess.call([sys.executable, str(script)], cwd=str(ROOT), env=env)
+    return subprocess.call(
+        [sys.executable, str(script)],
+        cwd=str(ROOT),
+        env=env,
+        stdin=subprocess.DEVNULL,
+    )
 
 
 def run_job() -> int:
@@ -651,8 +745,9 @@ def run_job() -> int:
 
 
 def main() -> int:
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     lock_ttl_minutes = _read_positive_int_env("SHORTS_JOB_LOCK_TTL_MINUTES", 110)
     if not acquire_lock(lock_ttl_minutes):
         return 0

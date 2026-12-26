@@ -4,9 +4,11 @@ from __future__ import annotations
 import json
 import math
 import os
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
+from uuid import uuid4
 
 
 def _utc(value: datetime | str) -> datetime:
@@ -20,10 +22,35 @@ def _utc(value: datetime | str) -> datetime:
 
 
 def _number(value: Any, default: float = 0.0) -> float:
+    if isinstance(value, bool):
+        return default
     try:
-        return float(value)
+        parsed = float(value)
     except (TypeError, ValueError):
         return default
+    if not math.isfinite(parsed):
+        return default
+    return parsed
+
+
+def _has_usable_analytics(analytics: Any) -> bool:
+    if not isinstance(analytics, dict):
+        return False
+    for key in (
+        "average_view_percentage",
+        "averageViewPercentage",
+        "average_view_duration_seconds",
+        "averageViewDuration",
+    ):
+        value = analytics.get(key)
+        if value is None or isinstance(value, bool):
+            continue
+        try:
+            if math.isfinite(float(value)):
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
 
 
 def _video_id(video: dict[str, Any]) -> str:
@@ -66,6 +93,13 @@ def analytics_date_window(published_at: datetime | str, target_hours: float = 48
     return published.date().isoformat(), target.date().isoformat()
 
 
+def _first_present(mapping: dict[str, Any], *keys: str) -> Any:
+    for key in keys:
+        if key in mapping and mapping[key] is not None:
+            return mapping[key]
+    return None
+
+
 def merge_48h_snapshots(
     existing: Iterable[dict[str, Any]],
     videos: Iterable[dict[str, Any]],
@@ -81,6 +115,8 @@ def merge_48h_snapshots(
     positions = {_video_id(row): index for index, row in enumerate(rows) if _video_id(row)}
 
     for video in videos:
+        if not isinstance(video, dict):
+            continue
         video_id = _video_id(video)
         published = video.get("published_at") or video.get("publishedAt")
         if not video_id or not published:
@@ -99,8 +135,13 @@ def merge_48h_snapshots(
                 rows[old_index]["topic_bucket"] = new_bucket
             continue
 
-        analytics_available = video_id in analytics_by_video
-        analytics = analytics_by_video.get(video_id) or {}
+        raw_analytics = (
+            analytics_by_video.get(video_id)
+            if isinstance(analytics_by_video, dict)
+            else None
+        )
+        analytics_available = _has_usable_analytics(raw_analytics)
+        analytics = raw_analytics if isinstance(raw_analytics, dict) else {}
         row = {
             "video_id": video_id,
             "title": str(video.get("title") or ""),
@@ -111,14 +152,14 @@ def merge_48h_snapshots(
             "topic_bucket": str(video.get("topic_bucket") or "general_it"),
             "status": "captured" if analytics_available else "analytics_pending",
             "trainable": bool(analytics_available and eligibility_hours <= age_hours <= maximum_age_hours),
-            "views": int(_number(video.get("views", video.get("viewCount")))),
-            "likes": int(_number(video.get("likes", video.get("likeCount")))),
-            "comments": int(_number(video.get("comments", video.get("commentCount")))),
+            "views": int(_number(_first_present(video, "views", "viewCount"))),
+            "likes": int(_number(_first_present(video, "likes", "likeCount"))),
+            "comments": int(_number(_first_present(video, "comments", "commentCount"))),
             "average_view_percentage": _number(
-                analytics.get("average_view_percentage", analytics.get("averageViewPercentage"))
+                _first_present(analytics, "average_view_percentage", "averageViewPercentage")
             ),
             "average_view_duration_seconds": _number(
-                analytics.get("average_view_duration_seconds", analytics.get("averageViewDuration"))
+                _first_present(analytics, "average_view_duration_seconds", "averageViewDuration")
             ),
         }
         if old_index is None:
@@ -136,6 +177,8 @@ def build_weekly_feedback(
     shrinkage: float = 10.0,
     min_weight: float = 0.85,
     max_weight: float = 1.15,
+    min_age_hours: float = 48.0,
+    max_age_hours: float = 72.0,
 ) -> dict[str, Any]:
     """Build bounded topic multipliers with minimum samples and prior shrinkage."""
     minimum_sample = max(2, int(minimum_sample))
@@ -149,7 +192,7 @@ def build_weekly_feedback(
             not isinstance(row, dict)
             or row.get("status") != "captured"
             or row.get("trainable") is not True
-            or not 48.0 <= actual_age <= 72.0
+            or not min_age_hours <= actual_age <= max_age_hours
         ):
             continue
         bucket = str(row.get("topic_bucket") or "general_it")
@@ -189,18 +232,38 @@ def build_weekly_feedback(
     }
 
 
-def load_json(path: Path, default: Any) -> Any:
+def load_json(path: Path, default: Any, *, strict: bool = False) -> Any:
     if not path.exists():
         return default
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        if strict:
+            raise
         return default
 
 
 def write_json_atomic(path: Path, payload: Any) -> None:
     """Atomically replace local state so retries remain idempotent."""
+    encoded = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(temporary, path)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.{uuid4().hex[:8]}.tmp")
+    try:
+        with open(temporary, "w", encoding="utf-8") as handle:
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        for attempt in range(5):
+            try:
+                os.replace(temporary, path)
+                return
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+    except Exception:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise

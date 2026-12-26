@@ -14,16 +14,40 @@ KITTEN_SAMPLE_RATE = 24000
 EDGE_DEFAULT_VOICE = "ko-KR-SunHiNeural"
 
 
-def _run_async(coro):
-    """Run an async coroutine from sync code."""
+EDGE_TTS_TIMEOUT_SECONDS = 180
+
+
+def _run_async(coro, timeout: float | None = EDGE_TTS_TIMEOUT_SECONDS):
+    """Run an async coroutine from sync code with a bounded timeout."""
+    async def _bounded():
+        if timeout is not None and timeout > 0:
+            return await asyncio.wait_for(coro, timeout=timeout)
+        return await coro
+
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        return asyncio.run(coro)
+        return asyncio.run(_bounded())
 
     # An event loop is already running on this thread; run the coroutine on a fresh loop in a worker thread.
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-        return executor.submit(asyncio.run, coro).result()
+        return executor.submit(asyncio.run, _bounded()).result()
+
+
+class _FfmpegCalledProcessError(subprocess.CalledProcessError):
+    """CalledProcessError whose string representation includes the ffmpeg stderr tail."""
+
+    def __str__(self) -> str:
+        base = super().__str__()
+        tail = (self.stderr or "").strip()[-500:]
+        return f"{base} stderr: {tail}" if tail else base
+
+
+def _remove_file_quietly(path: str) -> None:
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def _convert_audio_to_wav(source_path: str, output_file: str) -> None:
@@ -35,29 +59,53 @@ def _convert_audio_to_wav(source_path: str, output_file: str) -> None:
     except Exception:
         ffmpeg = "ffmpeg"
 
-    subprocess.run(
-        [
-            ffmpeg,
-            "-y",
-            "-i",
-            source_path,
-            "-ac",
-            "1",
-            "-ar",
-            str(KITTEN_SAMPLE_RATE),
-            "-acodec",
-            "pcm_s16le",
-            output_file,
-        ],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    abs_source = os.path.abspath(os.fspath(source_path))
+    abs_output = os.path.abspath(os.fspath(output_file))
+    try:
+        subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-i",
+                abs_source,
+                "-ac",
+                "1",
+                "-ar",
+                str(KITTEN_SAMPLE_RATE),
+                "-acodec",
+                "pcm_s16le",
+                abs_output,
+            ],
+            check=True,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+        )
+    except FileNotFoundError as exc:
+        _remove_file_quietly(abs_output)
+        raise RuntimeError(
+            "ffmpeg executable was not found. Install 'imageio-ffmpeg' or add ffmpeg to PATH."
+        ) from exc
+    except subprocess.TimeoutExpired:
+        _remove_file_quietly(abs_output)
+        raise
+    except subprocess.CalledProcessError as exc:
+        _remove_file_quietly(abs_output)
+        stderr_tail = (exc.stderr or "").strip()[-500:]
+        raise _FfmpegCalledProcessError(
+            exc.returncode,
+            exc.cmd,
+            output=exc.output,
+            stderr=stderr_tail,
+        ) from exc
 
 
 class TTS:
     def __init__(self) -> None:
-        self._provider = get_tts_provider().strip().lower()
+        self._provider = str(get_tts_provider() or "edge").strip().lower() or "edge"
         self._voice = get_tts_voice()
         self._model = None
 
@@ -70,7 +118,9 @@ class TTS:
                 f"Unsupported TTS provider '{self._provider}'. Expected 'kitten', 'edge', or 'silent'."
             )
 
-    def synthesize(self, text, output_file=os.path.join(ROOT_DIR, ".mp", "audio.wav")):
+    def synthesize(self, text, output_file=None):
+        if output_file is None:
+            output_file = os.path.join(ROOT_DIR, ".mp", "audio.wav")
         output_path = os.fspath(output_file)
         output_dir = os.path.dirname(output_path)
         if output_dir:
@@ -84,7 +134,8 @@ class TTS:
 
         import soundfile as sf
 
-        audio = self._model.generate(str(text or ""), voice=self._voice)
+        voice = str(self._voice or "").strip()
+        audio = self._model.generate(str(text or ""), voice=voice)
         sf.write(output_path, audio, KITTEN_SAMPLE_RATE)
         return output_path
 
@@ -106,6 +157,10 @@ class TTS:
 
     def _synthesize_edge(self, text, output_file):
         """Generate Korean speech via Microsoft Edge TTS and convert it to WAV for MoviePy."""
+        cleaned_text = str(text or "").strip()
+        if not cleaned_text:
+            raise ValueError("Cannot synthesize empty text with Edge TTS.")
+
         try:
             import edge_tts
         except ImportError as exc:
@@ -122,10 +177,15 @@ class TTS:
             mp3_path = tmp.name
 
         try:
-            communicate = edge_tts.Communicate(str(text or ""), voice)
+            communicate = edge_tts.Communicate(cleaned_text, voice)
             _run_async(communicate.save(mp3_path))
+            mp3_file = Path(mp3_path)
+            if not mp3_file.is_file() or mp3_file.stat().st_size <= 0:
+                raise RuntimeError(
+                    f"Edge TTS did not produce audio output for voice '{voice}'."
+                )
             _convert_audio_to_wav(mp3_path, output_path)
         finally:
-            Path(mp3_path).unlink(missing_ok=True)
+            _remove_file_quietly(mp3_path)
 
         return output_path

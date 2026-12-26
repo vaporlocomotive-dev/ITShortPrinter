@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import os
+import time
+import uuid
 from pathlib import Path
 from typing import Iterable
 
@@ -83,38 +85,93 @@ def _require_google_api_dependencies() -> None:
         )
 
 
+def _has_requested_scopes(creds: Credentials, requested_scopes: list[str]) -> bool:
+    if not requested_scopes:
+        return True
+    has_scopes_fn = getattr(creds, "has_scopes", None)
+    if callable(has_scopes_fn):
+        return bool(has_scopes_fn(requested_scopes))
+    persisted = getattr(creds, "scopes", None)
+    if not persisted:
+        return False
+    return set(requested_scopes).issubset(set(persisted))
+
+
 def load_credentials(scopes: Iterable[str] | None = None) -> Credentials | None:
     _require_google_api_dependencies()
-    scopes = list(scopes or DEFAULT_SCOPES)
+    requested_scopes = list(scopes) if scopes is not None else list(DEFAULT_SCOPES)
     if not TOKEN_PATH.exists():
         return None
-    return Credentials.from_authorized_user_file(str(TOKEN_PATH), scopes=scopes)
+    # Load with scopes=None so persisted superset scopes are preserved instead of
+    # being overwritten/downgraded by narrower caller scopes during refresh.
+    try:
+        creds = Credentials.from_authorized_user_file(str(TOKEN_PATH), scopes=None)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return None
+    if not _has_requested_scopes(creds, requested_scopes):
+        return None
+    return creds
 
 
 def save_credentials(creds: Credentials) -> None:
     _require_google_api_dependencies()
     ensure_secrets_dir()
-    temp_path = TOKEN_PATH.with_name(f".{TOKEN_PATH.name}.{os.getpid()}.tmp")
-    temp_path.write_text(creds.to_json(), encoding="utf-8")
+    temp_path = TOKEN_PATH.with_name(
+        f".{TOKEN_PATH.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    )
+    fd = os.open(str(temp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        os.chmod(temp_path, 0o600)
-    except OSError:
-        pass
-    os.replace(temp_path, TOKEN_PATH)
+        try:
+            handle = os.fdopen(fd, "w", encoding="utf-8")
+        except Exception:
+            os.close(fd)
+            raise
+        with handle:
+            handle.write(creds.to_json())
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.chmod(temp_path, 0o600)
+        except OSError:
+            pass
+        for attempt in range(8):
+            try:
+                os.replace(temp_path, TOKEN_PATH)
+                break
+            except PermissionError:
+                if attempt == 7:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
+    except Exception:
+        try:
+            temp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
-def get_credentials(scopes: Iterable[str] | None = None, interactive: bool = False) -> Credentials:
+def get_credentials(
+    scopes: Iterable[str] | None = None,
+    interactive: bool = False,
+    *,
+    persist: bool = True,
+) -> Credentials:
     """Load/refresh OAuth credentials. If interactive=True, run the first-time OAuth flow."""
     _require_google_api_dependencies()
-    scopes = list(scopes or DEFAULT_SCOPES)
+    requested_scopes = list(scopes) if scopes is not None else list(DEFAULT_SCOPES)
     ensure_secrets_dir()
-    creds = load_credentials(scopes)
+    creds = load_credentials(requested_scopes)
 
     if creds and creds.valid:
         return creds
 
     if creds and creds.expired and creds.refresh_token:
         creds.refresh(Request())
+        if not _has_requested_scopes(creds, requested_scopes):
+            raise RuntimeError(
+                "Refreshed YouTube OAuth token is missing required scopes. "
+                "Delete the token and rerun scripts/setup_youtube_oauth.py."
+            )
         save_credentials(creds)
         return creds
 
@@ -131,7 +188,10 @@ def get_credentials(scopes: Iterable[str] | None = None, interactive: bool = Fal
             "Create a Google Cloud OAuth Desktop client and save the downloaded JSON there."
         )
 
-    flow = InstalledAppFlow.from_client_secrets_file(str(CLIENT_SECRET_PATH), scopes=scopes)
+    flow = InstalledAppFlow.from_client_secrets_file(
+        str(CLIENT_SECRET_PATH),
+        scopes=requested_scopes,
+    )
     creds = flow.run_local_server(
         host="127.0.0.1",
         port=0,
@@ -142,7 +202,13 @@ def get_credentials(scopes: Iterable[str] | None = None, interactive: bool = Fal
         open_browser=False,
         prompt="consent",
     )
-    save_credentials(creds)
+    if not _has_requested_scopes(creds, requested_scopes):
+        raise RuntimeError(
+            "Authorized YouTube OAuth token is missing required scopes. "
+            "Grant all requested permissions and rerun scripts/setup_youtube_oauth.py."
+        )
+    if persist:
+        save_credentials(creds)
     return creds
 
 

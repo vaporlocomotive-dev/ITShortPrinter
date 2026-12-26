@@ -1,8 +1,46 @@
-import os
 import json
+import os
+import tempfile
+import time
 
 from typing import List
 from config import ROOT_DIR
+
+
+def _write_json_atomic(path: str, payload: dict) -> None:
+    """Serialize payload to JSON and atomically replace path via a unique sibling temp file."""
+    serialized = json.dumps(payload, indent=4, ensure_ascii=False)
+    target_dir = os.path.dirname(os.path.abspath(path))
+    os.makedirs(target_dir, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target_dir,
+            prefix=f".{os.path.basename(path)}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = tmp_file.name
+            tmp_file.write(serialized)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        for attempt in range(8):
+            try:
+                os.replace(tmp_path, path)
+                tmp_path = None
+                break
+            except PermissionError:
+                if attempt == 7:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 def get_cache_path() -> str:
     """
@@ -60,14 +98,32 @@ def get_provider_cache_path(provider: str) -> str:
 
     raise ValueError(f"Unsupported provider '{provider}'. Expected 'twitter' or 'youtube'.")
 
-def _read_json_dict(path: str) -> dict:
-    """Read a JSON object cache file, returning an empty dict on corrupt/non-dict data."""
+def _read_json_dict(path: str, *, strict: bool = False, raise_on_os_error: bool = False) -> dict:
+    """Read a JSON object cache file.
+
+    When ``strict=True``, return ``{}`` only if the file does not exist and
+    propagate read/parse/type errors so mutators never wipe existing state.
+    When ``raise_on_os_error=True``, propagate ``OSError`` (e.g. Windows lock)
+    while still allowing recovery from empty/corrupt JSON files.
+    """
+    if not os.path.exists(path):
+        return {}
     try:
         with open(path, 'r', encoding='utf-8') as file:
             parsed = json.load(file)
-    except (OSError, json.JSONDecodeError, ValueError):
+    except OSError:
+        if strict or raise_on_os_error:
+            raise
         return {}
-    return parsed if isinstance(parsed, dict) else {}
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        if strict:
+            raise
+        return {}
+    if not isinstance(parsed, dict):
+        if strict:
+            raise ValueError(f"Cache file must contain a JSON object: {path}")
+        return {}
+    return parsed
 
 
 def get_accounts(provider: str) -> List[dict]:
@@ -85,14 +141,13 @@ def get_accounts(provider: str) -> List[dict]:
 
     if not os.path.exists(cache_path):
         # Create the cache file
-        with open(cache_path, 'w', encoding='utf-8') as file:
-            json.dump({
-                "accounts": []
-            }, file, indent=4, ensure_ascii=False)
+        _write_json_atomic(cache_path, {"accounts": []})
 
     parsed = _read_json_dict(cache_path)
     accounts = parsed.get('accounts', [])
-    return accounts if isinstance(accounts, list) else []
+    if not isinstance(accounts, list):
+        return []
+    return [account for account in accounts if isinstance(account, dict)]
 
 def add_account(provider: str, account: dict) -> None:
     """
@@ -106,18 +161,15 @@ def add_account(provider: str, account: dict) -> None:
         None
     """
     cache_path = get_provider_cache_path(provider)
-
-    # Get the current accounts
-    accounts = get_accounts(provider)
-
-    # Add the new account
+    os.makedirs(get_cache_path(), exist_ok=True)
+    parsed = _read_json_dict(cache_path, strict=True)
+    raw_accounts = parsed.get('accounts', [])
+    if not isinstance(raw_accounts, list):
+        raise ValueError(f"Cache accounts field must be a list: {cache_path}")
+    accounts = [item for item in raw_accounts if isinstance(item, dict)]
     accounts.append(account)
-
-    # Write the new accounts to the cache
-    with open(cache_path, 'w', encoding='utf-8') as file:
-        json.dump({
-            "accounts": accounts
-        }, file, indent=4, ensure_ascii=False)
+    parsed['accounts'] = accounts
+    _write_json_atomic(cache_path, parsed)
 
 def remove_account(provider: str, account_id: str) -> None:
     """
@@ -130,23 +182,18 @@ def remove_account(provider: str, account_id: str) -> None:
     Returns:
         None
     """
-    # Get the current accounts
-    accounts = get_accounts(provider)
-
-    # Remove the account
-    accounts = [
-        account
-        for account in accounts
-        if not (isinstance(account, dict) and account.get('id') == account_id)
-    ]
-
-    # Write the new accounts to the cache
     cache_path = get_provider_cache_path(provider)
-
-    with open(cache_path, 'w', encoding='utf-8') as file:
-        json.dump({
-            "accounts": accounts
-        }, file, indent=4, ensure_ascii=False)
+    os.makedirs(get_cache_path(), exist_ok=True)
+    parsed = _read_json_dict(cache_path, strict=True)
+    raw_accounts = parsed.get('accounts', [])
+    if not isinstance(raw_accounts, list):
+        raise ValueError(f"Cache accounts field must be a list: {cache_path}")
+    parsed['accounts'] = [
+        account
+        for account in raw_accounts
+        if isinstance(account, dict) and account.get('id') != account_id
+    ]
+    _write_json_atomic(cache_path, parsed)
 
 def get_products() -> List[dict]:
     """
@@ -158,14 +205,13 @@ def get_products() -> List[dict]:
     os.makedirs(get_cache_path(), exist_ok=True)
     if not os.path.exists(get_afm_cache_path()):
         # Create the cache file
-        with open(get_afm_cache_path(), 'w', encoding='utf-8') as file:
-            json.dump({
-                "products": []
-            }, file, indent=4, ensure_ascii=False)
+        _write_json_atomic(get_afm_cache_path(), {"products": []})
 
     parsed = _read_json_dict(get_afm_cache_path())
     products = parsed.get("products", [])
-    return products if isinstance(products, list) else []
+    if not isinstance(products, list):
+        return []
+    return [product for product in products if isinstance(product, dict)]
     
 def add_product(product: dict) -> None:
     """
@@ -177,17 +223,16 @@ def add_product(product: dict) -> None:
     Returns:
         None
     """
-    # Get the current products
-    products = get_products()
-
-    # Add the new product
+    cache_path = get_afm_cache_path()
+    os.makedirs(get_cache_path(), exist_ok=True)
+    parsed = _read_json_dict(cache_path, strict=True)
+    raw_products = parsed.get("products", [])
+    if not isinstance(raw_products, list):
+        raise ValueError(f"Cache products field must be a list: {cache_path}")
+    products = [item for item in raw_products if isinstance(item, dict)]
     products.append(product)
-
-    # Write the new products to the cache
-    with open(get_afm_cache_path(), 'w', encoding='utf-8') as file:
-        json.dump({
-            "products": products
-        }, file, indent=4, ensure_ascii=False)
+    parsed["products"] = products
+    _write_json_atomic(cache_path, parsed)
     
 def get_results_cache_path() -> str:
     """
@@ -211,8 +256,7 @@ def _ensure_news_cache() -> None:
     cache_path = get_news_cache_path()
     os.makedirs(get_cache_path(), exist_ok=True)
     if not os.path.exists(cache_path):
-        with open(cache_path, 'w', encoding='utf-8') as file:
-            json.dump({"processed_urls": [], "latest_candidates": []}, file, indent=4)
+        _write_json_atomic(cache_path, {"processed_urls": [], "latest_candidates": []})
 
 def get_processed_news_urls() -> List[str]:
     """
@@ -229,7 +273,7 @@ def get_processed_news_urls() -> List[str]:
     if not isinstance(urls, list):
         return []
 
-    return [str(url).strip() for url in urls if str(url).strip()]
+    return [url.strip() for url in urls if isinstance(url, str) and url.strip()]
 
 def mark_news_processed(url: str) -> None:
     """
@@ -241,25 +285,28 @@ def mark_news_processed(url: str) -> None:
     Returns:
         None
     """
-    normalized_url = str(url).strip()
+    if not isinstance(url, str):
+        return
+    normalized_url = url.strip()
     if not normalized_url:
         return
 
     _ensure_news_cache()
 
-    parsed = _read_json_dict(get_news_cache_path())
+    parsed = _read_json_dict(get_news_cache_path(), raise_on_os_error=True)
 
-    processed_urls = parsed.get("processed_urls", [])
-    if not isinstance(processed_urls, list):
+    raw_urls = parsed.get("processed_urls", [])
+    if not isinstance(raw_urls, list):
         processed_urls = []
+    else:
+        processed_urls = [u.strip() for u in raw_urls if isinstance(u, str) and u.strip()]
 
     if normalized_url not in processed_urls:
         processed_urls.append(normalized_url)
 
     parsed["processed_urls"] = processed_urls[-500:]
 
-    with open(get_news_cache_path(), 'w', encoding='utf-8') as file:
-        json.dump(parsed, file, indent=4, ensure_ascii=False)
+    _write_json_atomic(get_news_cache_path(), parsed)
 
 def save_latest_news_candidates(candidates: List[dict]) -> None:
     """
@@ -273,12 +320,11 @@ def save_latest_news_candidates(candidates: List[dict]) -> None:
     """
     _ensure_news_cache()
 
-    parsed = _read_json_dict(get_news_cache_path())
+    parsed = _read_json_dict(get_news_cache_path(), raise_on_os_error=True)
 
     parsed["latest_candidates"] = candidates
 
-    with open(get_news_cache_path(), 'w', encoding='utf-8') as file:
-        json.dump(parsed, file, indent=4, ensure_ascii=False)
+    _write_json_atomic(get_news_cache_path(), parsed)
 
 def get_latest_news_candidates() -> List[dict]:
     """
@@ -295,4 +341,4 @@ def get_latest_news_candidates() -> List[dict]:
     if not isinstance(candidates, list):
         return []
 
-    return candidates
+    return [candidate for candidate in candidates if isinstance(candidate, dict)]

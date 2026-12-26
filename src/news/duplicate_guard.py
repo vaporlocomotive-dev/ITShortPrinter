@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import time
@@ -100,15 +101,15 @@ _TOPIC_STOPWORDS = {
     "새", "신제품", "시작", "개시", "출시", "공개", "발표", "국내", "한국",
 }
 _CANONICAL_SUBSTITUTIONS = (
-    (r"(?:에스케이|sk)[\s-]*하이닉스", "skhynix"),
-    (r"sk[\s-]+hynix", "skhynix"),
-    (r"삼성(?:전자)?", "samsung"),
-    (r"애플", "apple"),
-    (r"엔비디아", "nvidia"),
-    (r"에이엠디", "amd"),
-    (r"아이폰\s*(\d+)", r"iphone \1"),
-    (r"갤럭시", "galaxy"),
-    (r"라이젠", "ryzen"),
+    (r"(?:에스케이|sk)[\s-]*하이닉스", " skhynix "),
+    (r"sk[\s-]+hynix", " skhynix "),
+    (r"삼성(?:전자)?", " samsung "),
+    (r"애플", " apple "),
+    (r"엔비디아", " nvidia "),
+    (r"에이엠디", " amd "),
+    (r"아이폰\s*(\d+[a-z0-9]*)", r" iphone \1 "),
+    (r"갤럭시", " galaxy "),
+    (r"라이젠", " ryzen "),
     (r"사전\s*예약|예약\s*판매|pre[\s-]*orders?", " preorderevent "),
     (r"대량\s*생산|양산|mass[\s-]*production", " massproductionevent "),
     (r"리뷰|reviews?", " reviewevent "),
@@ -119,8 +120,9 @@ _SUPPLIER_BRAND_TOKENS = {"skhynix", "samsung", "amd", "intel", "qualcomm"}
 _EVENT_TOKENS = {"preorderevent", "massproductionevent", "reviewevent", "launchevent"}
 _MODEL_PATTERN = re.compile(
     r"(?<![a-z0-9])(?:hbm\s*\d+[a-z0-9]*|rtx\s*\d+[a-z0-9]*|gtx\s*\d+[a-z0-9]*|"
-    r"iphone\s*\d+[a-z0-9]*|galaxy\s*[sz]\s*\d+[a-z0-9]*|[sz]\s*\d{2}[a-z0-9]*|"
-    r"ryzen(?:\s*\d+)?\s*\d{4,5}[a-z0-9]*|\d{4,5}x3d|core\s*ultra\s*\d+[a-z0-9]*|"
+    r"iphone\s*\d+[a-z0-9]*|(?:galaxy\s*)?(?:z\s*)?(?:fold|flip)\s*\d+[a-z0-9]*|"
+    r"galaxy\s*[sz]\s*\d+[a-z0-9]*|[sz]\s*\d{2}[a-z0-9]*|"
+    r"ryzen(?:\s*\d+)?\s*\d{4,5}[a-z0-9]*|\d{4,5}x3d|core\s*ultra\s*\d+(?:[a-z0-9]+|\s+(?!(?:19|20)\d{2}(?![a-z0-9]))\d{3,4}[a-z0-9]*)?|"
     r"m\s*\d+[a-z0-9]*)(?![a-z0-9])",
     re.IGNORECASE,
 )
@@ -133,9 +135,19 @@ def _canonical_semantic_text(title: str) -> str:
     return " ".join(text.split())
 
 
+def _canonicalize_model_id(raw_match: str) -> str:
+    value = raw_match.casefold().strip()
+    value = re.sub(r"^ryzen(?:\s*\d+)?\s+(?=\d{4,5})", "", value)
+    compact = re.sub(r"\s+", "", value)
+    compact = re.sub(r"^ryzen(?:[3579](?=\d{4,5}))?", "", compact)
+    compact = re.sub(r"^galaxy", "", compact)
+    compact = re.sub(r"^z(?=(?:fold|flip)\d)", "", compact)
+    return compact
+
+
 def _model_identifiers(title: str) -> set[str]:
     canonical = _canonical_semantic_text(title)
-    return {re.sub(r"\s+", "", match.casefold()) for match in _MODEL_PATTERN.findall(canonical)}
+    return {_canonicalize_model_id(match) for match in _MODEL_PATTERN.findall(canonical)}
 
 
 def _topic_tokens(title: str) -> set[str]:
@@ -185,13 +197,19 @@ def semantic_topics_similar(left: str, right: str) -> bool:
 
 
 def _is_recent_topic_item(item: dict[str, Any], now: float) -> bool:
-    raw_timestamp = item.get("uploaded_at_unix") or item.get("reserved_at_unix")
+    raw_timestamp = item.get("uploaded_at_unix")
+    if raw_timestamp in (None, ""):
+        raw_timestamp = item.get("reserved_at_unix")
     if raw_timestamp in (None, ""):
         # Legacy rows have no timestamp; retain the prior conservative behavior.
         return True
+    if isinstance(raw_timestamp, bool):
+        return True
     try:
         timestamp = float(raw_timestamp)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        return True
+    if not math.isfinite(timestamp):
         return True
     return now - timestamp <= SEMANTIC_TOPIC_WINDOW_SECONDS
 
@@ -205,11 +223,14 @@ def is_stale_pending_upload(
     """Return whether a pending-upload reservation is too old to block reuse."""
     if item.get("upload_status") != "pending_upload":
         return False
+    raw_reserved_at = item.get("reserved_at_unix")
+    if isinstance(raw_reserved_at, bool):
+        return True
     try:
-        reserved_at = float(item.get("reserved_at_unix") or 0)
-    except (TypeError, ValueError):
-        reserved_at = 0
-    if reserved_at <= 0:
+        reserved_at = float(raw_reserved_at or 0)
+    except (TypeError, ValueError, OverflowError):
+        return True
+    if not math.isfinite(reserved_at) or reserved_at <= 0:
         return True
     return (time.time() if now is None else now) - reserved_at > stale_seconds
 
@@ -310,7 +331,20 @@ def file_lock(lock_path: Path, stale_seconds: int = _LOCK_STALE_SECONDS):
                         }
                     ).encode("utf-8"),
                 )
-            finally:
+            except Exception:
+                os.close(fd)
+                for attempt in range(8):
+                    try:
+                        lock_path.unlink(missing_ok=True)
+                        break
+                    except PermissionError:
+                        if attempt == 7:
+                            break
+                        time.sleep(0.01 * (attempt + 1))
+                    except OSError:
+                        break
+                raise
+            else:
                 os.close(fd)
             break
         except FileExistsError:
@@ -349,7 +383,13 @@ def file_lock(lock_path: Path, stale_seconds: int = _LOCK_STALE_SECONDS):
         except (FileNotFoundError, OSError, json.JSONDecodeError):
             lock_data = None
         if isinstance(lock_data, dict) and lock_data.get("owner_token") == owner_token:
-            try:
-                lock_path.unlink()
-            except FileNotFoundError:
-                pass
+            for attempt in range(8):
+                try:
+                    lock_path.unlink()
+                    break
+                except FileNotFoundError:
+                    break
+                except PermissionError:
+                    if attempt == 7:
+                        break
+                    time.sleep(0.01 * (attempt + 1))

@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 import json
+import math
+import os
 import re
+import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
+from uuid import uuid4
 
 from config import get_youtube_channel_config
-from youtube_api.auth import DEFAULT_SCOPES, get_credentials, youtube_analytics_service, youtube_data_service
+from youtube_api.auth import DEFAULT_SCOPES, READONLY_SCOPES, get_credentials, youtube_analytics_service, youtube_data_service
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 UPLOAD_HISTORY_PATH = PROJECT_ROOT / "data" / "upload_history.json"
@@ -21,7 +25,7 @@ ISO_DURATION_RE = re.compile(
 
 
 def parse_video_id(value: str | None) -> str | None:
-    if not value:
+    if not isinstance(value, str) or not value:
         return None
     value = value.strip()
     if re.fullmatch(r"[A-Za-z0-9_-]{6,}", value):
@@ -46,32 +50,44 @@ def parse_iso8601_duration_seconds(duration: str | None) -> int:
 
 
 def to_int(value: Any, default: int = 0) -> int:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
+    if isinstance(value, bool):
         return default
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(numeric):
+        return default
+    return int(numeric)
 
 
 def to_float(value: Any, default: float = 0.0) -> float:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
+    if isinstance(value, bool):
         return default
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(numeric):
+        return default
+    return numeric
 
 
 def load_upload_history(path: Path = UPLOAD_HISTORY_PATH) -> list[dict[str, Any]]:
-    if not path.exists():
-        return []
     try:
+        if not path.exists():
+            return []
         data = json.loads(path.read_text(encoding="utf-8"))
         return data if isinstance(data, list) else []
-    except json.JSONDecodeError:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return []
 
 
 def upload_history_by_video_id(history: Iterable[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     mapped: dict[str, dict[str, Any]] = {}
     for item in history:
+        if not isinstance(item, dict):
+            continue
         vid = parse_video_id(item.get("uploaded_url"))
         if vid:
             mapped[vid] = item
@@ -85,7 +101,10 @@ def get_channel_summary(youtube=None) -> dict[str, Any]:
     if not channels:
         raise RuntimeError("No YouTube channel returned for authorized account.")
     active = None
-    expected_channel_id = get_youtube_channel_config()["id"]
+    expected_channel_id = (
+        os.getenv("EXPECTED_YOUTUBE_CHANNEL_ID", "").strip()
+        or get_youtube_channel_config()["id"]
+    )
     for item in channels:
         if expected_channel_id and item.get("id") == expected_channel_id:
             active = item
@@ -109,7 +128,9 @@ def get_channel_summary(youtube=None) -> dict[str, Any]:
     }
 
 
-def list_recent_upload_video_ids(youtube, uploads_playlist: str, max_results: int = 50) -> list[str]:
+def list_recent_upload_video_ids(youtube, uploads_playlist: str | None, max_results: int = 50) -> list[str]:
+    if not uploads_playlist:
+        return []
     ids: list[str] = []
     page_token = None
     while len(ids) < max_results:
@@ -146,8 +167,38 @@ def get_videos(youtube, video_ids: list[str]) -> list[dict[str, Any]]:
     return videos
 
 
-def query_video_analytics(analytics, start_date: date, end_date: date) -> dict[str, dict[str, Any]]:
+def query_video_analytics(
+    analytics,
+    start_date: date,
+    end_date: date,
+    video_ids: list[str] | None = None,
+) -> dict[str, dict[str, Any]]:
     metrics = "views,estimatedMinutesWatched,averageViewDuration,averageViewPercentage,subscribersGained,subscribersLost"
+    result: dict[str, dict[str, Any]] = {}
+    if video_ids is not None:
+        cleaned_ids = [vid for vid in video_ids if isinstance(vid, str) and vid.strip()]
+        if not cleaned_ids:
+            return result
+        for i in range(0, len(cleaned_ids), 50):
+            chunk = cleaned_ids[i : i + 50]
+            response = analytics.reports().query(
+                ids="channel==MINE",
+                startDate=start_date.isoformat(),
+                endDate=end_date.isoformat(),
+                metrics=metrics,
+                dimensions="video",
+                filters=f"video=={','.join(chunk)}",
+                sort="-views",
+                maxResults=len(chunk),
+            ).execute()
+            headers = [h.get("name") for h in response.get("columnHeaders", [])]
+            for row in response.get("rows", []):
+                item = dict(zip(headers, row))
+                video_id = item.pop("video", None)
+                if video_id:
+                    result[video_id] = item
+        return result
+
     response = analytics.reports().query(
         ids="channel==MINE",
         startDate=start_date.isoformat(),
@@ -159,7 +210,6 @@ def query_video_analytics(analytics, start_date: date, end_date: date) -> dict[s
     ).execute()
     headers = [h.get("name") for h in response.get("columnHeaders", [])]
     rows = response.get("rows", [])
-    result: dict[str, dict[str, Any]] = {}
     for row in rows:
         item = dict(zip(headers, row))
         video_id = item.pop("video", None)
@@ -182,6 +232,19 @@ def query_daily_analytics(analytics, start_date: date, end_date: date) -> list[d
     return [dict(zip(headers, row)) for row in response.get("rows", [])]
 
 
+_WORD_BOUNDARY_PATTERNS = {
+    token: re.compile(rf"(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])")
+    for token in ("ai", "api", "sdk", "cpu", "gpu", "hbm", "pc", "intel", "fold", "loop", "watch")
+}
+
+
+def _matches_topic_keyword(text: str, keyword: str) -> bool:
+    pattern = _WORD_BOUNDARY_PATTERNS.get(keyword)
+    if pattern is not None:
+        return bool(pattern.search(text))
+    return keyword in text
+
+
 def classify_topic(title: str, description: str = "") -> dict[str, Any]:
     text = f"{title} {description}".lower()
     rules = [
@@ -191,18 +254,16 @@ def classify_topic(title: str, description: str = "") -> dict[str, Any]:
         ("gaming/emulation", ["게임", "emulat", "ps2", "에뮬"]),
         ("ai/software", ["openai", "chatgpt", "ai", "인공지능", "소프트웨어"]),
     ]
-    matched = [label for label, keywords in rules if any(k in text for k in keywords)]
+    matched = [label for label, keywords in rules if any(_matches_topic_keyword(text, k) for k in keywords)]
     # IT한 하루 is intentionally about IT hardware plus AI industry. Treat AI stories
     # as in-scope when they are tied to chips/PC/GPU/supply-chain or consumer AI
     # services, and only warn on developer/research-only software topics.
     developer_only_terms = ["sdk", "framework", "api", "coding", "benchmark", "개발자", "프레임워크", "벤치마크", "코딩"]
-    has_developer_only_terms = any(k in text for k in developer_only_terms)
+    has_developer_only_terms = any(_matches_topic_keyword(text, k) for k in developer_only_terms)
     has_hardware_category = bool({"chip/pc/semiconductor", "smartphone/foldable", "wearable/accessory"}.intersection(matched))
-    has_consumer_ai = any(k in text for k in ["chatgpt", "gemini", "claude", "제미나이", "클로드", "음성", "검색", "앱"])
+    has_consumer_ai = any(_matches_topic_keyword(text, k) for k in ["chatgpt", "gemini", "claude", "제미나이", "클로드", "음성", "검색", "앱"])
     has_hardware_or_consumer_ai = has_hardware_category or has_consumer_ai
-    allowed_fit = not ("ai/software" in matched and has_developer_only_terms and not has_hardware_category)
-    if "ai/software" in matched and not has_hardware_or_consumer_ai and has_developer_only_terms:
-        allowed_fit = False
+    allowed_fit = not ("ai/software" in matched and has_developer_only_terms and not has_hardware_or_consumer_ai)
     return {
         "topic_categories": matched or ["other_hardware_or_it"],
         "fits_current_channel_scope": allowed_fit,
@@ -302,17 +363,22 @@ def build_insights(videos: list[dict[str, Any]], daily: list[dict[str, Any]]) ->
 
 
 def collect_performance_report(days: int = 28, max_videos: int = 50) -> dict[str, Any]:
-    creds = get_credentials(scopes=DEFAULT_SCOPES, interactive=False)
+    creds = get_credentials(scopes=READONLY_SCOPES, interactive=False)
     youtube = youtube_data_service(creds)
     analytics = youtube_analytics_service(creds)
     channel = get_channel_summary(youtube)
     if not channel.get("expected_channel_match"):
         raise RuntimeError(f"Authorized channel mismatch: {channel}")
-    end_date = date.today() - timedelta(days=1)
+    end_date = datetime.now(timezone.utc).date() - timedelta(days=1)
     start_date = end_date - timedelta(days=max(days - 1, 0))
-    video_ids = list_recent_upload_video_ids(youtube, channel["uploads_playlist"], max_results=max_videos)
+    uploads_playlist = channel.get("uploads_playlist")
+    video_ids = (
+        list_recent_upload_video_ids(youtube, uploads_playlist, max_results=max_videos)
+        if uploads_playlist
+        else []
+    )
     videos_raw = get_videos(youtube, video_ids)
-    analytics_by_video = query_video_analytics(analytics, start_date, end_date)
+    analytics_by_video = query_video_analytics(analytics, start_date, end_date, video_ids=video_ids)
     daily = query_daily_analytics(analytics, start_date, end_date)
     history_by_id = upload_history_by_video_id(load_upload_history())
     videos = [normalize_video(item, analytics_by_video, history_by_id) for item in videos_raw]
@@ -325,22 +391,57 @@ def collect_performance_report(days: int = 28, max_videos: int = 50) -> dict[str
     }
 
 
+def _write_text_atomic(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = path.with_name(f".{path.name}.{os.getpid()}.{uuid4().hex[:8]}.tmp")
+    try:
+        with open(temp_path, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        for attempt in range(8):
+            try:
+                os.replace(temp_path, path)
+                break
+            except PermissionError:
+                if attempt == 7:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
+    except Exception:
+        try:
+            temp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def write_report_files(report: dict[str, Any], output_dir: Path | None = None) -> dict[str, str]:
     output_dir = output_dir or REPORTS_DIR
     output_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     json_path = output_dir / f"youtube_performance_{stamp}.json"
     md_path = output_dir / f"youtube_performance_{stamp}.md"
-    json_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    md_path.write_text(render_markdown_report(report), encoding="utf-8")
+    _write_text_atomic(
+        json_path,
+        json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False),
+    )
+    _write_text_atomic(md_path, render_markdown_report(report))
     return {"json": str(json_path), "markdown": str(md_path)}
+
+
+def _clean_markdown_inline(value: Any, *, max_len: int | None = None) -> str:
+    text = re.sub(r"[\r\n]+", " ", str(value or "")).strip()
+    text = text.replace("|", " ").replace("[", "(").replace("]", ")")
+    if max_len is not None:
+        return text[:max_len]
+    return text
 
 
 def render_video_table(videos: list[dict[str, Any]], limit: int = 10) -> str:
     lines = ["|순위|기간조회수|평균시청|유지율|순구독|제목|", "|---:|---:|---:|---:|---:|---|"]
     for idx, v in enumerate(videos[:limit], 1):
         a = v["analytics_window"]
-        title = v["title"].replace("|", " ")[:70]
+        title = _clean_markdown_inline(v.get("title"), max_len=70)
         lines.append(
             f"|{idx}|{a['views']}|{a['average_view_duration_seconds']:.1f}s|{a['retention_signal_percentage']:.1f}%|{a['net_subscribers']}|[{title}]({v['url']})|"
         )
@@ -357,7 +458,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         category_lines.append(f"|{cat}|{values['videos']}|{values['views']}|{values['net_subscribers']}|")
     scope_warnings = insights.get("scope_warnings", [])
     warning_block = "없음" if not scope_warnings else "\n".join(
-        f"- {w['title']} ({', '.join(w['categories'])})" for w in scope_warnings
+        f"- {_clean_markdown_inline(w.get('title'))} ({', '.join(w['categories'])})" for w in scope_warnings
     )
     return f"""# YouTube Shorts 성과 분석 준비 리포트
 

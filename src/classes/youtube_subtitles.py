@@ -1,6 +1,8 @@
 import math
 import os
 import re
+import time
+from uuid import uuid4
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -44,6 +46,7 @@ def normalize_subtitle_text(text: str) -> str:
 
 def split_script_for_subtitles(text: str, max_chars: int = 34) -> list[str]:
     """Split a Korean narration script into short subtitle chunks."""
+    max_chars = max(1, int(max_chars))
     cleaned = re.sub(r"\s+", " ", normalize_subtitle_text(text)).strip()
     if not cleaned:
         return []
@@ -223,25 +226,45 @@ def write_script_srt(
     duration_seconds: float,
     max_chars: int = 24,
 ) -> str:
-    """Write deterministic SRT subtitles from a narration script."""
+    """Write deterministic SRT subtitles from a narration script atomically."""
     path_str = os.fspath(srt_path)
-    parent = os.path.dirname(path_str)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    with open(path_str, "w", encoding="utf-8") as file:
-        file.write(
-            build_script_srt_content(
-                script,
-                duration_seconds=duration_seconds,
-                max_chars=max_chars,
-            )
-        )
+    parent = os.path.dirname(path_str) or "."
+    os.makedirs(parent, exist_ok=True)
+    tmp_path = os.path.join(
+        parent,
+        f".{os.path.basename(path_str)}.{os.getpid()}.{uuid4().hex[:8]}.tmp",
+    )
+    content = build_script_srt_content(
+        script,
+        duration_seconds=duration_seconds,
+        max_chars=max_chars,
+    )
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as file:
+            file.write(content)
+        for attempt in range(8):
+            try:
+                os.replace(tmp_path, path_str)
+                break
+            except PermissionError:
+                if attempt == 7:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
     return path_str
 
 
 def parse_srt_timestamp(timestamp: str) -> float:
     """Parse an SRT or WebVTT timestamp into seconds."""
-    token = str(timestamp or "").strip().split()[0]
+    tokens = str(timestamp or "").strip().split()
+    if not tokens:
+        raise ValueError(f"Invalid SRT timestamp: {timestamp!r}")
+    token = tokens[0]
     parts = token.split(":")
     if len(parts) == 3:
         hours, minutes, rest = parts
@@ -256,13 +279,21 @@ def parse_srt_timestamp(timestamp: str) -> float:
         seconds, millis = rest.split(".", 1)
     else:
         seconds, millis = rest, "0"
+    if not (
+        hours.isascii() and hours.isdigit()
+        and minutes.isascii() and minutes.isdigit()
+        and seconds.isascii() and seconds.isdigit()
+        and millis.isascii() and millis.isdigit()
+    ):
+        raise ValueError(f"Invalid SRT timestamp: {timestamp!r}")
+    hours_i = int(hours)
+    minutes_i = int(minutes)
+    seconds_i = int(seconds)
     millis_padded = (millis + "000")[:3]
-    return (
-        int(hours) * 3600
-        + int(minutes) * 60
-        + int(seconds)
-        + int(millis_padded) / 1000.0
-    )
+    millis_i = int(millis_padded)
+    if hours_i < 0 or minutes_i < 0 or minutes_i >= 60 or seconds_i < 0 or seconds_i >= 60 or millis_i < 0:
+        raise ValueError(f"Invalid SRT timestamp: {timestamp!r}")
+    return hours_i * 3600 + minutes_i * 60 + seconds_i + millis_i / 1000.0
 
 
 def parse_srt_entries(srt_path: str) -> list[tuple[float, float, str]]:
@@ -333,6 +364,17 @@ def _truncate_to_width(draw, text: str, font, max_width: int, stroke_width: int)
     return (text + suffix) if text else suffix
 
 
+def _load_font(font_path: str | os.PathLike | None, size: int):
+    """Load a TrueType font or fall back to Pillow's default font when unavailable."""
+    path_str = os.fspath(font_path).strip() if font_path else ""
+    if path_str:
+        try:
+            return ImageFont.truetype(path_str, size)
+        except OSError:
+            pass
+    return ImageFont.load_default()
+
+
 def _fit_text_lines(
     draw,
     text: str,
@@ -344,12 +386,12 @@ def _fit_text_lines(
     stroke_width: int,
 ) -> tuple[ImageFont.FreeTypeFont, list[str]]:
     for size in range(initial_size, min_size - 1, -2):
-        font = ImageFont.truetype(font_path, size)
+        font = _load_font(font_path, size)
         lines = _wrap_text_by_pixels(draw, text, font, max_width, stroke_width)
         if len(lines) <= max_lines:
             return font, lines
 
-    font = ImageFont.truetype(font_path, min_size)
+    font = _load_font(font_path, min_size)
     lines = _wrap_text_by_pixels(draw, text, font, max_width, stroke_width)
     if len(lines) > max_lines:
         kept = lines[:max_lines]
@@ -431,19 +473,48 @@ def create_subtitle_clips(srt_path: str, font_path: str) -> list:
     from moviepy.editor import ImageClip
 
     clips = []
-    for start, end, text in parse_srt_entries(srt_path):
-        duration = max(0.1, end - start)
-        image = render_subtitle_image(text, font_path)
-        fade_seconds = min(SUBTITLE_FADE_SECONDS, duration / 4)
-        clip = (
-            ImageClip(np.array(image))
-            .set_start(start)
-            .set_duration(duration)
-            .set_position(("center", 1280))
-        )
-        if fade_seconds > 0:
-            clip = clip.crossfadein(fade_seconds).crossfadeout(fade_seconds)
-        clips.append(clip)
+    try:
+        for start, end, text in parse_srt_entries(srt_path):
+            duration = max(0.1, end - start)
+            image = render_subtitle_image(text, font_path)
+            fade_seconds = min(SUBTITLE_FADE_SECONDS, duration / 4)
+            clip = (
+                ImageClip(np.array(image))
+                .set_start(start)
+                .set_duration(duration)
+                .set_position(("center", 1280))
+            )
+            if fade_seconds > 0:
+                faded_in = None
+                try:
+                    faded_in = clip.crossfadein(fade_seconds)
+                    if faded_in is not clip:
+                        prev_clip = clip
+                        clip = faded_in
+                        try:
+                            prev_clip.close()
+                        except Exception:
+                            pass
+                    clip = clip.crossfadeout(fade_seconds)
+                except Exception:
+                    try:
+                        clip.close()
+                    except Exception:
+                        pass
+                    if faded_in is not None and faded_in is not clip:
+                        try:
+                            faded_in.close()
+                        except Exception:
+                            pass
+                    raise
+            clips.append(clip)
+    except Exception:
+        for existing in clips:
+            try:
+                existing.close()
+            except Exception:
+                pass
+        raise
     return clips
 
 
@@ -456,7 +527,7 @@ def render_title_overlay_image(
     """Render a persistent top title banner as a transparent RGBA image."""
     image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(image)
-    badge_font = ImageFont.truetype(font_path, 31)
+    badge_font = _load_font(font_path, 31)
     stroke_width = 4
 
     box_x, box_y = 46, 44
@@ -515,12 +586,34 @@ def create_title_overlay_clip(text: str, font_path: str, duration: float):
     display_duration = title_overlay_display_duration(duration)
     fade_seconds = min(TITLE_OVERLAY_FADE_SECONDS, display_duration / 3)
     image = render_title_overlay_image(text, font_path)
-    clip = (
-        ImageClip(np.array(image))
-        .set_start(0)
-        .set_duration(display_duration)
-        .set_position(("center", 0))
-    )
-    if fade_seconds > 0:
-        clip = clip.crossfadein(fade_seconds).crossfadeout(fade_seconds)
-    return clip
+    base_clip = ImageClip(np.array(image))
+    clip = base_clip
+    try:
+        clip = (
+            base_clip
+            .set_start(0)
+            .set_duration(display_duration)
+            .set_position(("center", 0))
+        )
+        if fade_seconds > 0:
+            faded_in = clip.crossfadein(fade_seconds)
+            if faded_in is not clip:
+                prev_clip = clip
+                clip = faded_in
+                try:
+                    prev_clip.close()
+                except Exception:
+                    pass
+            clip = clip.crossfadeout(fade_seconds)
+        return clip
+    except Exception:
+        try:
+            clip.close()
+        except Exception:
+            pass
+        if base_clip is not clip:
+            try:
+                base_clip.close()
+            except Exception:
+                pass
+        raise

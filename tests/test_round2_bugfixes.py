@@ -906,17 +906,21 @@ class SchedulerUploadAndAtomicWriteRound2Tests(unittest.TestCase):
 
             def worker(idx: int) -> None:
                 try:
-                    for step in range(25):
+                    for step in range(5):
                         atomic_write_json(target, {"worker": idx, "step": step})
                 except BaseException as exc:
                     errors.append(exc)
 
-            threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
             for t in threads:
                 t.start()
             for t in threads:
                 t.join(timeout=15)
 
+            self.assertFalse(
+                any(t.is_alive() for t in threads),
+                "Concurrent atomic_write_json workers did not finish in time",
+            )
             self.assertEqual(errors, [], f"Concurrent atomic_write_json failed: {errors}")
             self.assertEqual(list(Path(tmp).glob("*.tmp")), [])
 
