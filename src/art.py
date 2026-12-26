@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from config import ROOT_DIR
 
 try:
@@ -13,5 +15,9 @@ def print_banner() -> None:
     Returns:
         None
     """
-    with open(f"{ROOT_DIR}/assets/banner.txt", "r") as file:
-        print(colored(file.read(), "green"))
+    banner_path = Path(ROOT_DIR) / "assets" / "banner.txt"
+    try:
+        content = banner_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return
+    print(colored(content, "green"))

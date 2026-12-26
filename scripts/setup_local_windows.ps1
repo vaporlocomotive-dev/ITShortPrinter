@@ -24,12 +24,13 @@ param(
 $ErrorActionPreference = "Stop"
 
 $RootDir = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
-Set-Location $RootDir
+Set-Location -LiteralPath $RootDir
 
 $RequiredPythonVersion = "3.12"
 if (
     [string]::IsNullOrWhiteSpace($VenvDir) -or
     [System.IO.Path]::IsPathRooted($VenvDir) -or
+    $VenvDir.StartsWith("-") -or
     $VenvDir.Contains("\") -or
     $VenvDir.Contains("/") -or
     $VenvDir -in @(".", "..")
@@ -45,7 +46,11 @@ function Write-Step([string]$Message) {
 
 function Get-PythonMinorVersion([string]$PythonExe) {
     try {
-        return (& $PythonExe -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')") 2>$null
+        $output = (& $PythonExe -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')") 2>$null
+        if ($LASTEXITCODE -ne 0) {
+            return ""
+        }
+        return ([string]($output | Select-Object -First 1)).Trim()
     }
     catch {
         return ""
@@ -53,18 +58,21 @@ function Get-PythonMinorVersion([string]$PythonExe) {
 }
 
 function Resolve-Python312 {
-    $candidates = @()
-
     if ($Python) {
-        $candidates += $Python
+        $explicitVersion = Get-PythonMinorVersion $Python
+        if ($explicitVersion -eq $RequiredPythonVersion) {
+            return @{ Command = $Python; Args = @() }
+        }
+        throw "Specified -Python '$Python' is version '$explicitVersion', but this project requires Python $RequiredPythonVersion."
     }
 
     # Preferred Windows launcher path. Keep this literal for docs/tests: py -3.12
-    $pyLauncher = Get-Command py -ErrorAction SilentlyContinue
+    $pyLauncher = Get-Command py -CommandType Application -ErrorAction SilentlyContinue
     if ($pyLauncher) {
         try {
-            $version = (& py -3.12 -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')") 2>$null
-            if ($version -eq $RequiredPythonVersion) {
+            $output = (& py -3.12 -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')") 2>$null
+            $version = ([string]($output | Select-Object -First 1)).Trim()
+            if ($LASTEXITCODE -eq 0 -and $version -eq $RequiredPythonVersion) {
                 return @{ Command = "py"; Args = @("-3.12") }
             }
         }
@@ -73,8 +81,9 @@ function Resolve-Python312 {
         }
     }
 
+    $candidates = @()
     foreach ($name in @("python3.12", "python")) {
-        $cmd = Get-Command $name -ErrorAction SilentlyContinue
+        $cmd = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue
         if ($cmd) {
             $candidates += $cmd.Source
         }
@@ -97,26 +106,32 @@ function Invoke-Python($PythonSpec, [string[]]$Arguments) {
 
 Write-Step "Root: $RootDir"
 
-if (-not (Test-Path "config.json")) {
-    Copy-Item "config.example.json" "config.json"
+if (-not (Test-Path -LiteralPath "config.json")) {
+    Copy-Item -LiteralPath "config.example.json" -Destination "config.json"
     Write-Step "Created config.json from config.example.json"
 }
 
-if ((Test-Path ".env.example") -and -not (Test-Path ".env")) {
-    Copy-Item ".env.example" ".env"
+if ((Test-Path -LiteralPath ".env.example") -and -not (Test-Path -LiteralPath ".env")) {
+    Copy-Item -LiteralPath ".env.example" -Destination ".env"
     Write-Step "Created .env from .env.example"
 }
 
-if ((Test-Path $VenvPython) -and $RecreateVenv) {
+if ((Test-Path -LiteralPath $VenvPath) -and $RecreateVenv) {
     $venvItem = Get-Item -LiteralPath $VenvPath -Force
     if (($venvItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
         throw "Refusing to recursively remove a linked virtual environment: $VenvPath"
+    }
+    $nestedLink = Get-ChildItem -LiteralPath $VenvPath -Recurse -Force -ErrorAction SilentlyContinue |
+        Where-Object { ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0 } |
+        Select-Object -First 1
+    if ($nestedLink) {
+        throw "Refusing to recursively remove a virtual environment containing a linked path: $($nestedLink.FullName)"
     }
     Write-Step "Removing existing $VenvDir because -RecreateVenv was passed"
     Remove-Item -Recurse -Force -LiteralPath $VenvPath
 }
 
-if (Test-Path $VenvPython) {
+if (Test-Path -LiteralPath $VenvPython) {
     $existingVersion = Get-PythonMinorVersion $VenvPython
     if ($existingVersion -ne $RequiredPythonVersion) {
         throw "Existing $VenvDir uses Python $existingVersion, but this project requires $RequiredPythonVersion. Rerun with -RecreateVenv."
@@ -133,18 +148,21 @@ else {
 
 Write-Step "Using venv Python: $VenvPython"
 & $VenvPython -m ensurepip --upgrade | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    throw "Failed to bootstrap pip with ensurepip (exit code $LASTEXITCODE)."
+}
 & $VenvPython -m pip install --upgrade pip setuptools wheel
 if ($LASTEXITCODE -ne 0) {
     throw "Failed to upgrade pip/setuptools/wheel (exit code $LASTEXITCODE)."
 }
-$requirementsFile = if (Test-Path "requirements.lock") { "requirements.lock" } else { "requirements.txt" }
+$requirementsFile = if (Test-Path -LiteralPath "requirements.lock") { "requirements.lock" } else { "requirements.txt" }
 & $VenvPython -m pip install -r $requirementsFile
 if ($LASTEXITCODE -ne 0) {
     throw "Failed to install $requirementsFile (exit code $LASTEXITCODE)."
 }
 
 $magickPath = ""
-$magickCommand = Get-Command magick -ErrorAction SilentlyContinue
+$magickCommand = Get-Command magick -CommandType Application -ErrorAction SilentlyContinue
 if ($magickCommand) {
     $magickPath = $magickCommand.Source
 }
@@ -152,10 +170,10 @@ if ($magickCommand) {
 $firefoxProfile = ""
 if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
     $profileRoot = Join-Path $env:APPDATA "Mozilla\Firefox\Profiles"
-    if (Test-Path $profileRoot) {
-        $defaultProfile = Get-ChildItem $profileRoot -Directory -Filter "*default-release*" | Select-Object -First 1
+    if (Test-Path -LiteralPath $profileRoot) {
+        $defaultProfile = Get-ChildItem -LiteralPath $profileRoot -Directory -Filter "*default-release*" -ErrorAction SilentlyContinue | Select-Object -First 1
         if (-not $defaultProfile) {
-            $defaultProfile = Get-ChildItem $profileRoot -Directory | Select-Object -First 1
+            $defaultProfile = Get-ChildItem -LiteralPath $profileRoot -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
         }
         if ($defaultProfile) {
             $firefoxProfile = $defaultProfile.FullName
@@ -165,8 +183,11 @@ if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
 
 $ConfigPath = Join-Path $RootDir "config.json"
 $config = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+if ($null -eq $config) {
+    throw "config.json is empty or null: $ConfigPath"
+}
 
-if ($magickPath) {
+if ($magickPath -and -not $config.imagemagick_path) {
     $config | Add-Member -NotePropertyName "imagemagick_path" -NotePropertyValue $magickPath -Force
 }
 
@@ -184,8 +205,30 @@ if (-not $config.tts_provider) {
 
 $configJson = ($config | ConvertTo-Json -Depth 20) + [Environment]::NewLine
 $utf8WithoutBom = New-Object System.Text.UTF8Encoding($false)
-[System.IO.File]::WriteAllText($ConfigPath, $configJson, $utf8WithoutBom)
+$tempConfigPath = Join-Path $RootDir (".config.json." + $PID + "." + [System.Guid]::NewGuid().ToString("N") + ".tmp")
+try {
+    [System.IO.File]::WriteAllText($tempConfigPath, $configJson, $utf8WithoutBom)
+    if (Test-Path -LiteralPath $ConfigPath) {
+        [System.IO.File]::Replace($tempConfigPath, $ConfigPath, $null)
+    }
+    else {
+        Move-Item -LiteralPath $tempConfigPath -Destination $ConfigPath -Force
+    }
+}
+finally {
+    if (Test-Path -LiteralPath $tempConfigPath) {
+        Remove-Item -LiteralPath $tempConfigPath -Force -ErrorAction SilentlyContinue
+    }
+}
 Write-Step "Updated config.json with Windows-friendly defaults"
+
+$env:PYTHONUTF8 = "1"
+$env:PYTHONIOENCODING = "utf-8"
+try {
+    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+}
+catch {
+}
 
 Write-Step "Running local preflight..."
 & $VenvPython "scripts/preflight_local.py"
